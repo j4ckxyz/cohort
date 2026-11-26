@@ -1,0 +1,137 @@
+import Foundation
+
+/// Every failure the app can show. Each case carries enough context to tell the user what
+/// actually went wrong and what to do about it — never a bare "request failed".
+public enum HermesError: Error, Sendable, Equatable {
+    /// The URL could not be parsed or uses an unsupported scheme.
+    case invalidURL(String)
+    /// DNS, TLS, refused connection, timeout, offline… (`URLError` code + host).
+    case unreachable(host: String, reason: String)
+    /// The URL answered, but it is the Hermes web dashboard (it redirects to /login).
+    case dashboardNotAPIServer
+    /// The URL answered with something that is not a Hermes API server at all.
+    case notHermes(detail: String)
+    /// 401 — key missing/wrong. `profileScoped` is true when hitting /p/<profile>/.
+    case unauthorized(profileScoped: Bool)
+    /// 403 — authenticated but not allowed.
+    case forbidden(String)
+    /// Route missing on this server version.
+    case unsupported(feature: String, serverVersion: String?)
+    /// The server is older than the minimum this app can talk to at all.
+    case incompatibleVersion(serverVersion: String?, reason: String)
+    /// Profile prefix not served (multiplexing disabled or profile unknown).
+    case profileNotFound(String)
+    /// 429 / concurrency cap.
+    case rateLimited(retryAfter: Int?)
+    /// Any other non-2xx with the server's own message.
+    case server(status: Int, message: String, code: String?)
+    /// Response body did not match what we expected.
+    case decoding(String)
+    /// The agent run ended in failure (SSE run.failed etc.).
+    case runFailed(String)
+    case cancelled
+}
+
+extension HermesError {
+    /// Worth retrying as-is: the network dropped or the server was briefly busy.
+    public var isTransient: Bool {
+        switch self {
+        case .unreachable, .rateLimited: true
+        case .server(let status, _, _): status >= 500
+        default: false
+        }
+    }
+}
+
+extension HermesError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL(let s):
+            "“\(s)” isn’t a valid server address."
+        case .unreachable(let host, _):
+            "Can’t reach \(host)."
+        case .dashboardNotAPIServer:
+            "This is the Hermes dashboard, not the API server."
+        case .notHermes:
+            "This server isn’t a Hermes API server."
+        case .unauthorized(let scoped):
+            scoped ? "This profile rejected the API key." : "The API key was rejected."
+        case .forbidden:
+            "The server refused this request."
+        case .unsupported(let feature, let version):
+            "\(feature) isn’t supported by Hermes \(version ?? "on this server")."
+        case .incompatibleVersion(let version, _):
+            "Incompatible Hermes version\(version.map { " (\($0))" } ?? "")."
+        case .profileNotFound(let p):
+            "The profile “\(p)” isn’t available on this server."
+        case .rateLimited:
+            "The agent is busy."
+        case .server(let status, let message, _):
+            message.isEmpty ? "The server returned an error (\(status))." : message
+        case .decoding:
+            "The server sent a response this app doesn’t understand."
+        case .runFailed(let msg):
+            msg.isEmpty ? "The agent couldn’t finish this reply." : msg
+        case .cancelled:
+            "Cancelled."
+        }
+    }
+
+    public var recoverySuggestion: String? {
+        switch self {
+        case .invalidURL:
+            "Enter the full address, for example https://my-server.tailnet.ts.net:8642."
+        case .unreachable(_, let reason):
+            "\(reason) Check the address and port, that the Hermes gateway is running, and that this Mac is on the same network or tailnet."
+        case .dashboardNotAPIServer:
+            "The API server runs on a separate port (8642 by default). Enable it with API_SERVER_ENABLED=true and expose that port, then use its address here. See Help for a prompt you can give your agent."
+        case .notHermes(let detail):
+            "\(detail) Make sure the address points at the Hermes API server (default port 8642)."
+        case .unauthorized(let scoped):
+            scoped
+                ? "In multi-profile mode every profile needs its own API_SERVER_KEY (from ~/.hermes/profiles/<name>/.env). The default profile’s key won’t work here."
+                : "Copy API_SERVER_KEY from ~/.hermes/.env on the server and paste it here."
+        case .forbidden(let msg):
+            msg
+        case .unsupported:
+            "Update Hermes on the server (hermes update) to use this feature."
+        case .incompatibleVersion(_, let reason):
+            reason + " Update Hermes on the server with “hermes update”, then try again."
+        case .profileNotFound:
+            "Check the profile name, and that gateway.multiplex_profiles is enabled on the server."
+        case .rateLimited(let after):
+            after.map { "Try again in \($0) seconds." } ?? "Too many runs are in progress. Try again shortly."
+        case .server(_, _, let code):
+            code.map { "Error code: \($0)" }
+        case .decoding(let detail):
+            "The server may be running a newer or older Hermes than this app expects. (\(detail))"
+        case .runFailed:
+            "Try sending the message again."
+        case .cancelled:
+            nil
+        }
+    }
+
+    /// Single string for alerts and inline banners.
+    public var fullMessage: String {
+        [errorDescription, recoverySuggestion].compactMap { $0 }.joined(separator: " ")
+    }
+
+    static func from(_ urlError: URLError, host: String) -> HermesError {
+        let reason: String = switch urlError.code {
+        case .notConnectedToInternet: "This Mac is offline."
+        case .cannotFindHost, .dnsLookupFailed: "The host name couldn’t be found."
+        case .cannotConnectToHost: "Nothing is listening on that port."
+        case .timedOut: "The connection timed out."
+        case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+             .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot:
+            "A secure (TLS) connection couldn’t be made."
+        case .appTransportSecurityRequiresSecureConnection:
+            "Plain http:// is only allowed for local or tailnet addresses."
+        case .cancelled: "The request was cancelled."
+        default: urlError.localizedDescription
+        }
+        if urlError.code == .cancelled { return .cancelled }
+        return .unreachable(host: host, reason: reason)
+    }
+}

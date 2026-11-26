@@ -1,0 +1,431 @@
+import AppKit
+import CohortUI
+import HermesKit
+import ScreenCaptureKit
+import SwiftUI
+
+// cohort-snapshot — renders the real Cohort views to PNGs without ever showing a window.
+//
+//   cohort-snapshot --out DIR [--mock URL] [--legacy URL] [--env .env] [--only name,name]
+//
+// Nothing ever appears on screen: the process uses the `.prohibited` activation policy (no Dock
+// icon, never takes focus) and each window is ordered in *below the desktop wallpaper* with mouse
+// events ignored. The window server still composites it, so ScreenCaptureKit captures exactly what
+// the user would see — Liquid Glass, sidebar rows, SF Symbols — without it ever being visible.
+// (Needs Screen Recording permission for the terminal; falls back to view caching without it.)
+
+nonisolated(unsafe) var argv = Array(CommandLine.arguments.dropFirst())
+func opt(_ name: String) -> String? {
+    guard let i = argv.firstIndex(of: name), i + 1 < argv.count else { return nil }
+    return argv[i + 1]
+}
+
+let outDir = URL(fileURLWithPath: opt("--out") ?? "snapshots")
+let mockURL = opt("--mock")
+let legacyURL = opt("--legacy")
+let envPath = opt("--env")
+let only = opt("--only").map { Set($0.split(separator: ",").map(String.init)) }
+try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+func loadEnv(_ path: String) -> [String: String] {
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [:] }
+    var out: [String: String] = [:]
+    for line in text.split(whereSeparator: \.isNewline) {
+        guard !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
+        out[String(line[..<eq]).trimmingCharacters(in: .whitespaces)] =
+            String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+    }
+    return out
+}
+
+func freshModel() -> AppModel {
+    let defaults = UserDefaults(suiteName: "cohort-snapshot-\(UUID().uuidString)")!
+    return AppModel(store: AccountStore(directory: nil), secrets: InMemorySecretStore(), defaults: defaults)
+}
+
+func settle(_ model: AppModel? = nil, seconds: Double = 1.5) async {
+    let end = Date().addingTimeInterval(seconds)
+    while Date() < end {
+        try? await Task.sleep(for: .milliseconds(50))
+        if let model, model.agents.contains(where: { $0.connection == .connecting }) { continue }
+    }
+}
+
+func render<V: View>(_ name: String, _ view: V, model: AppModel, size: CGSize, dark: Bool = false,
+                     before: ((AppModel) async -> Void)? = nil) async {
+    if let only, !only.contains(name) { return }
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
+    window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    window.title = "Cohort"
+    window.isReleasedWhenClosed = false
+    let controller = NSHostingController(rootView: view.environment(model))
+    controller.sizingOptions = []
+    window.contentViewController = controller
+    window.setContentSize(size)
+    window.ignoresMouseEvents = true
+    window.collectionBehavior = [.transient, .ignoresCycle, .canJoinAllSpaces]
+    window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+    window.setFrameOrigin(NSPoint(x: 80, y: 80))
+    window.orderFrontRegardless()
+    await before?(model)
+    await settle(model)
+    let url = outDir.appending(path: "\(name).png")
+    if let image = await captureWithScreenCaptureKit(window) {
+        try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: url)
+    } else if let frameView = window.contentView?.superview,
+              let rep = frameView.bitmapImageRepForCachingDisplay(in: frameView.bounds) {
+        frameView.cacheDisplay(in: frameView.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        print("  (fallback capture: glass and sidebar rows may be missing)")
+    }
+    print("✓ \(url.path)")
+    window.close()
+}
+
+func captureWithScreenCaptureKit(_ window: NSWindow) async -> CGImage? {
+    guard CGPreflightScreenCaptureAccess() else { return nil }
+    do {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard let scWindow = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else { return nil }
+        let config = SCStreamConfiguration()
+        config.width = Int(scWindow.frame.width * window.backingScaleFactor)
+        config.height = Int(scWindow.frame.height * window.backingScaleFactor)
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        return try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: scWindow), configuration: config)
+    } catch {
+        print("  ScreenCaptureKit failed: \(error.localizedDescription)")
+        return nil
+    }
+}
+
+@MainActor
+func run() async {
+    let mainSize = CGSize(width: 1180, height: 740)
+
+    await render("00-avatar-lab", AvatarLab(), model: freshModel(), size: CGSize(width: 1180, height: 900))
+    await render("00-avatar-lab-dark", AvatarLab(), model: freshModel(), size: CGSize(width: 1180, height: 900), dark: true)
+
+    // 1. First run / sign-in.
+    await render("01-welcome", RootView(), model: freshModel(), size: CGSize(width: 720, height: 620))
+
+    // 2. Help page with the copyable prompt.
+    await render("02-help", HelpView(), model: freshModel(), size: CGSize(width: 600, height: 640))
+
+    // 3. Main window against the mock server (three multiplexed profiles).
+    if let mockURL {
+        func mockModel() async -> AppModel {
+            let m = freshModel()
+            let base = try! HermesEndpoint.parse(mockURL)
+            m.addAgentUnverified(endpoint: base, apiKey: "mock-default-key-0001", name: "Chief of Staff", pinned: true)
+            m.addAgentUnverified(endpoint: HermesEndpoint(baseURL: base.baseURL, profile: "helix"), apiKey: "mock-helix-key-0002")
+            m.addAgentUnverified(endpoint: HermesEndpoint(baseURL: base.baseURL, profile: "sidequest-content"), apiKey: "mock-sidequest-key-03")
+            m.addAgentUnverified(endpoint: HermesEndpoint(baseURL: base.baseURL, profile: "research"), apiKey: "wrong")
+            await m.connectAll()
+            m.selection = .agent(m.agents[0].id)
+            return m
+        }
+        let m = await mockModel()
+        await render("03-main-light", RootView(), model: m, size: mainSize)
+        await render("04-main-dark", RootView(), model: m, size: mainSize, dark: true)
+
+        let m2 = await mockModel()
+        m2.showAutomatedRuns = true
+        await render("05-show-automated", RootView(), model: m2, size: mainSize)
+
+        let m3 = await mockModel()
+        await render("06-chat-streamed", RootView(), model: m3, size: mainSize) { model in
+            model.startNewChat(in: model.agents[1])
+            if let c = model.conversation(for: model.selection) {
+                c.draftText = "What did you find on lipid nanoparticles?"
+                c.send()
+                while c.isBusy { try? await Task.sleep(for: .milliseconds(50)) }
+            }
+        }
+
+        // Connect only the default agent: discovery should bring in the other profiles.
+        let m5 = freshModel()
+        m5.addAgentUnverified(endpoint: try! HermesEndpoint.parse(mockURL), apiKey: "mock-default-key-0001")
+        await m5.connectAll()
+        let locked = m5.agents.first { $0.account.endpoint.profile == "helix" }
+        m5.selection = .agent((locked ?? m5.agents[0]).id)
+        print("  discovered: " + m5.agents.map { "\($0.account.endpoint.profile ?? "default")\($0.needsKey ? " (needs key)" : "")" }.joined(separator: ", "))
+        await render("11-discovered-profiles", RootView(), model: m5, size: mainSize)
+
+        let m4 = await mockModel()
+        m4.selection = .agent(m4.agents[3].id)
+        await render("07-profile-key-error", RootView(), model: m4, size: mainSize)
+
+        // Feedback round 2.
+        func mockURLFor(_ path: String) -> URL { URL(string: mockURL + path)! }
+        let a = await mockModel()
+        let chief = a.agents[0]
+        a.expandedAgents = [chief.id]
+        print("  chief conversations: " + chief.conversations.map { "\($0.source ?? "?")" }.joined(separator: ","))
+
+        CohortDebug.expandToolDetails = true
+        a.selection = .session(agent: chief.id, id: "20261126_181502_a1b2")
+        await render("12-tool-details", RootView(), model: a, size: mainSize) { m in
+            await m.conversation(for: m.selection)?.loadIfNeeded()
+            try? await Task.sleep(for: .seconds(2))   // favicons
+        }
+        CohortDebug.expandToolDetails = false
+
+        a.selection = .session(agent: chief.id, id: "20261126_074500_dd01")
+        await render("13-cron-delivery-and-reply", RootView(), model: a, size: mainSize) { m in
+            await m.conversation(for: m.selection)?.loadIfNeeded()
+            try? await Task.sleep(for: .seconds(1.5))
+        }
+
+        // Realtime: a routine posts into the open chat and into another one.
+        a.selection = .session(agent: chief.id, id: "20261126_074500_dd01")
+        await render("14-realtime-and-unread", RootView(), model: a, size: mainSize) { m in
+            await m.conversation(for: m.selection)?.loadIfNeeded()
+            _ = try? await URLSession.shared.data(from: mockURLFor("/_mock/deliver?session=20261126_074500_dd01&job=Daily%20Surf%20catch-up%20(8am)&text=Update:%20swell%20picked%20up,%204-5%20ft%20at%206:30am."))
+            _ = try? await URLSession.shared.data(from: mockURLFor("/_mock/deliver?session=20261126_093011_c3d4&job=Inbox%20cleanup&text=Your%20oat%20milk%20order%20shipped."))
+            try? await Task.sleep(for: .milliseconds(1100))
+            await m.pollAll()
+            let c = m.conversation(for: m.selection)
+            print("  realtime: open chat now has \(c?.items.count ?? 0) bubbles; last is routine “\(c?.items.last?.routine ?? "-")”")
+            print("  unread grocery chat: \(chief.allSessions.first { $0.id == "20261126_093011_c3d4" }.map { m.isUnread(chief, $0) } ?? false)")
+            try? await Task.sleep(for: .seconds(1))
+        }
+
+        a.selection = .routines(agent: chief.id, job: nil)
+        await render("15-routines-grid", RootView(), model: a, size: mainSize)
+        a.selection = .routines(agent: chief.id, job: "7f3e21")
+        await render("16-routine-detail", RootView(), model: a, size: mainSize) { _ in try? await Task.sleep(for: .seconds(1.5)) }
+
+        a.appearance.bubbleColor = .bot
+        a.appearance.background = .aurora
+        a.selection = .session(agent: chief.id, id: "20261126_074500_dd01")
+        await render("17-themed-chat-dark", RootView(), model: a, size: mainSize, dark: true) { m in
+            m.conversation(for: m.selection)?.draftText = "Perfect, set an alarm for 6"
+            try? await Task.sleep(for: .seconds(1))
+        }
+        await render("18-settings-appearance", SettingsView(tab: .appearance), model: a, size: CGSize(width: 720, height: 640))
+        a.appearance.bubbleColor = .accent
+        a.appearance.background = .none
+        await render("19-settings-advanced", SettingsView(tab: .advanced), model: a, size: CGSize(width: 720, height: 520))
+        await render("20-new-bot-sheet", NewBotSheet(name: "Research Assistant"), model: a, size: CGSize(width: 500, height: 420))
+
+        // Create a bot against the mock: the sheet's job ends once the agent has been asked; the
+        // bot shows as "Setting up…" in the sidebar, then appears for real.
+        let b = freshModel()
+        b.addAgentUnverified(endpoint: try! HermesEndpoint.parse(mockURL), apiKey: "mock-default-key-0001")
+        await b.connectAll()
+        b.selection = .agent(b.agents[0].id)
+        let t0 = Date()
+        do {
+            try await b.startCreatingBot(displayName: "Research Assistant", purpose: "Reads new papers", on: b.agents[0])
+            print("  bot creation started in \(String(format: "%.1f", Date().timeIntervalSince(t0)))s; pending: \(b.pendingBots.map(\.profile))")
+        } catch {
+            print("  create bot FAILED: \(error)")
+        }
+        await render("21a-bot-setting-up", RootView(), model: b, size: mainSize) { _ in try? await Task.sleep(for: .seconds(1.5)) }
+        for _ in 0..<60 where !b.pendingBots.isEmpty { try? await Task.sleep(for: .seconds(0.5)) }
+        print("  after wait: pending=\(b.pendingBots.map(\.profile)) agents=\(b.agents.map { $0.account.endpoint.profile ?? "default" }) in \(Int(Date().timeIntervalSince(t0)))s")
+        await render("21-bot-created", RootView(), model: b, size: mainSize)
+
+        // Background turns: a slow reply keeps going while you read another chat, and a fresh
+        // launch (same saved state) picks the run up again.
+        if only == nil || only!.contains(where: { $0.hasPrefix("30") }) {
+            let dir = FileManager.default.temporaryDirectory.appending(path: "cohort-snap-\(UUID().uuidString)")
+            let suite = "cohort-snapshot-bg-\(UUID().uuidString)"
+            let secrets = InMemorySecretStore()
+            func bgModel() -> AppModel {
+                AppModel(store: AccountStore(directory: dir), secrets: secrets, defaults: UserDefaults(suiteName: suite)!)
+            }
+            let bg = bgModel()
+            bg.addAgentUnverified(endpoint: try! HermesEndpoint.parse(mockURL), apiKey: "mock-default-key-0001")
+            bg.addAgentUnverified(endpoint: HermesEndpoint(baseURL: try! HermesEndpoint.parse(mockURL).baseURL, profile: "helix"), apiKey: "mock-helix-key-0002")
+            await bg.connectAll()
+            print("  runs supported: \(bg.agents[0].server?.supportsRuns == true)")
+            bg.startNewChat(in: bg.agents[0])
+            let chat = bg.conversation(for: bg.selection)!
+            chat.draftText = "Take it slow and plan my week"
+            chat.send()
+            try? await Task.sleep(for: .seconds(1.5))
+            let other = bg.agents[1]
+            bg.expandedAgents = [bg.agents[0].id]
+            bg.selection = other.conversations.first.map { .session(agent: other.id, id: $0.id) } ?? .agent(other.id)
+            print("  working: \(bg.isWorking(bg.agents[0])) session=\(chat.sessionID ?? "nil")")
+            await render("30a-working-elsewhere", RootView(), model: bg, size: mainSize)
+            await render("30a-working-elsewhere-dark", RootView(), model: bg, size: mainSize, dark: true)
+            // "Relaunch": a new model from the same saved state, while the run is still going.
+            let relaunched = bgModel()
+            relaunched.start()
+            for _ in 0..<40 where relaunched.agents.first?.connection != .connected { try? await Task.sleep(for: .seconds(0.25)) }
+            try? await Task.sleep(for: .seconds(0.5))
+            if let sid = chat.sessionID { relaunched.selection = .session(agent: relaunched.agents[0].id, id: sid) }
+            let resumed = relaunched.conversation(for: relaunched.selection)
+            print("  relaunched: busy=\(resumed?.isBusy == true) working=\(relaunched.isWorking(relaunched.agents[0]))")
+            await render("30b-resumed-after-relaunch", RootView(), model: relaunched, size: mainSize) { _ in try? await Task.sleep(for: .seconds(0.5)) }
+            for _ in 0..<60 where resumed?.isBusy == true { try? await Task.sleep(for: .seconds(0.25)) }
+            print("  resumed reply: " + (resumed?.items.last.map { "\($0.role) “\($0.text.prefix(50))”" } ?? "none"))
+            print("  original finished too: busy=\(chat.isBusy) last=“\(chat.items.last?.text.prefix(40) ?? "")”")
+            await render("30c-resumed-finished", RootView(), model: relaunched, size: mainSize)
+        }
+
+        // Another client (Discord, a phone) starts a reply: Cohort notices on its next poll.
+        if only == nil || only!.contains("32-remote-work") {
+            let rw = await mockModel()
+            let chief = rw.agents[0]
+            if let s = chief.conversations.first(where: { $0.source == "discord" }) ?? chief.conversations.first {
+                let outsider = HermesClient(endpoint: chief.account.endpoint, apiKey: "mock-default-key-0001")
+                _ = try? await outsider.submitRun(sessionID: s.id, message: "Take it slow: what's on this weekend?", idempotencyKey: UUID().uuidString)
+                try? await Task.sleep(for: .seconds(1))
+                await rw.pollAll()
+                print("  remote work seen: agent=\(rw.isWorking(chief)) session=\(rw.isWorking(chief, session: s.id))")
+                rw.expandedAgents = [chief.id]
+                rw.selection = .session(agent: chief.id, id: s.id)
+                await render("32-remote-work", RootView(), model: rw, size: mainSize) { m in
+                    await m.conversation(for: m.selection)?.loadIfNeeded()
+                }
+                for _ in 0..<40 where rw.isWorking(chief) { await rw.pollAll(); try? await Task.sleep(for: .seconds(0.5)) }
+                print("  after reply: agent working=\(rw.isWorking(chief))")
+            }
+        }
+
+        // Hide Personal Info.
+        let pv = await mockModel()
+        pv.appearance.hidePersonalInfo = true
+        pv.selection = .session(agent: pv.agents[0].id, id: "20261126_190000_md01")
+        pv.expandedAgents = [pv.agents[0].id]
+        await render("31-hide-personal-info", RootView(), model: pv, size: CGSize(width: 1180, height: 1400)) { m in
+            await m.conversation(for: m.selection)?.loadIfNeeded()
+            try? await Task.sleep(for: .seconds(2))
+        }
+
+        // Media: attachments, agent MEDIA tags, YouTube, web images and video, timeline notices.
+        let md = await mockModel()
+        md.selection = .session(agent: md.agents[0].id, id: "20261126_190000_md01")
+        await render("24-media-chat", RootView(), model: md, size: CGSize(width: 1180, height: 2300)) { m in
+            await m.conversation(for: m.selection)?.loadIfNeeded()
+            try? await Task.sleep(for: .seconds(1))
+            if let c = m.conversation(for: m.selection) {
+                print("  media chat: " + c.items.map { i in
+                    "\(i.role == .user ? "U" : i.role == .event ? "E" : "A")[\(i.media.map(\.id).map { String($0.prefix(14)) }.joined(separator: ","))]"
+                }.joined(separator: " "))
+            }
+            try? await Task.sleep(for: .seconds(5))
+        }
+
+        // A live reply that attaches a picture: it must still show after the transcript reloads.
+        let lv = await mockModel()
+        lv.appearance.backgroundReplies = false   // live pictures come with the session stream
+        await render("25-live-picture", RootView(), model: lv, size: mainSize) { m in
+            m.startNewChat(in: m.agents[0])
+            guard let c = m.conversation(for: m.selection) else { return }
+            c.draftText = "Can you send me a picture of the sunset?"
+            c.send()
+            while c.isBusy { try? await Task.sleep(for: .milliseconds(50)) }
+            await c.reload()
+            let path = "/home/ubuntu/.hermes/images/sunset.png"
+            let saved = m.media.capturedFile(path: path, host: m.agents[0].account.endpoint.displayHost)
+            print("  live picture: user bubbles=\(c.items.filter { $0.role == .user }.count) media=\(c.items.last?.media.map(\.id) ?? []) captured=\(saved?.lastPathComponent ?? "NO")")
+            try? await Task.sleep(for: .seconds(1))
+        }
+
+        CohortDebug.autoplayMedia = true
+        md.selection = .session(agent: md.agents[0].id, id: "20261126_190000_md01")
+        await render("26-media-playing", RootView(), model: md, size: CGSize(width: 1180, height: 1100)) { _ in
+            try? await Task.sleep(for: .seconds(9))
+        }
+        CohortDebug.scrollToTop = true
+        let top = await mockModel()
+        top.selection = .session(agent: top.agents[0].id, id: "20261126_190000_md01")
+        await render("26b-media-top-playing", RootView(), model: top, size: CGSize(width: 1180, height: 1100)) { m in
+            await m.conversation(for: m.selection)?.loadIfNeeded()
+            try? await Task.sleep(for: .seconds(10))
+        }
+        CohortDebug.scrollToTop = false
+        CohortDebug.autoplayMedia = false
+    }
+
+    if let legacyURL {
+        let m = freshModel()
+        m.addAgentUnverified(endpoint: try! HermesEndpoint.parse(legacyURL), apiKey: "mock-default-key-0001", name: "Old Hermes")
+        await m.connectAll()
+        m.selection = .agent(m.agents[0].id)
+        await render("08-legacy-server", RootView(), model: m, size: mainSize)
+    }
+
+    // 4. The real server from .env.
+    if let envPath {
+        let env = loadEnv(envPath)
+        if let url = env["HERMES_API_ENDPOINT"], let key = env["HERMES_API_KEY"], let ep = try? HermesEndpoint.parse(url, profile: env["HERMES_PROFILE"]) {
+            let m = freshModel()
+            m.addAgentUnverified(endpoint: ep, apiKey: key)
+            for (k, v) in env where k.hasPrefix("HERMES_KEY_") {
+                let profile = k.dropFirst("HERMES_KEY_".count).lowercased().replacingOccurrences(of: "_", with: "-")
+                m.addAgentUnverified(endpoint: HermesEndpoint(baseURL: ep.baseURL, profile: profile), apiKey: v)
+            }
+            await m.connectAll()
+            print("  real server agents: " + m.agents.map { "\($0.account.endpoint.profile ?? "default")\($0.needsKey ? " (needs key)" : $0.connection == .connected ? " (connected)" : "")" }.joined(separator: ", "))
+            m.selection = .agent(m.agents[0].id)
+            // Big transcripts (500+ messages) take a moment over the network.
+            if let c = m.conversation(for: m.selection) {
+                await c.loadIfNeeded()
+                print("  opened “\(c.title)”: \(c.items.count) bubbles, phase \(c.phase)")
+            }
+            for agent in m.agents {
+                let bySource = Dictionary(grouping: agent.conversations, by: { $0.source ?? "?" }).mapValues(\.count)
+                print("  \(agent.displayName): \(agent.conversations.count) chats \(bySource.sorted { $0.key < $1.key })")
+            }
+            if let agent = m.agents.first, let found = try? await agent.client.scanSources() {
+                print("  source scan: \(found.sorted())")
+            }
+            m.expandedAgents = [m.agents[0].id]
+            await render("09-real-server", RootView(), model: m, size: mainSize)
+            // Chats started from an API client: Hermes stamps those user turns internal_notification.
+            if let first = m.agents.first,
+               let s = first.conversations.first(where: { $0.source == "api_server" && ($0.title ?? "").contains("Tail") })
+                ?? first.conversations.first(where: { $0.source == "api_server" && ($0.message_count ?? 0) > 2 }) {
+                m.selection = .session(agent: first.id, id: s.id)
+                await render("27-real-api-chat", RootView(), model: m, size: mainSize) { m in
+                    await m.conversation(for: m.selection)?.loadIfNeeded()
+                    let items = m.conversation(for: m.selection)?.items ?? []
+                    print("  real api chat “\(s.title ?? s.id)”: \(items.filter { $0.role == .user }.count) of your messages, \(items.filter { $0.role == .assistant }.count) replies, \(items.filter { $0.role == .event }.count) notices")
+                }
+                m.appearance.hidePersonalInfo = true
+                m.expandedAgents = [first.id]
+                await render("27b-real-api-chat-private", RootView(), model: m, size: mainSize, dark: true)
+                m.appearance.hidePersonalInfo = false
+            }
+            if let first = m.agents.first,
+               let wanted = ProcessInfo.processInfo.environment["COHORT_SHOT_SESSION"],
+               let s = first.conversations.first(where: { $0.id == wanted }) {
+                m.selection = .session(agent: first.id, id: s.id)
+                await render("28-real-media-chat", RootView(), model: m, size: CGSize(width: 1180, height: 1100)) { m in
+                    await m.conversation(for: m.selection)?.loadIfNeeded()
+                    try? await Task.sleep(for: .seconds(2))
+                    let items = m.conversation(for: m.selection)?.items ?? []
+                    print("  real media chat “\(s.title ?? s.id)”: \(items.flatMap(\.media).count) media items")
+                    try? await Task.sleep(for: .seconds(3))
+                }
+            }
+            if let first = m.agents.first {
+                m.selection = .routines(agent: first.id, job: nil)
+                await render("22-real-routines", RootView(), model: m, size: mainSize)
+                if let job = first.sortedJobs.first(where: { $0.displayName.hasPrefix("Important email") })
+                    ?? first.sortedJobs.first(where: { ($0.runCount ?? 0) > 0 && !$0.isPaused }) {
+                    m.selection = .routines(agent: first.id, job: job.id)
+                    await render("23-real-routine-detail", RootView(), model: m, size: mainSize) { _ in try? await Task.sleep(for: .seconds(4)) }
+                }
+                m.selection = .agent(first.id)
+            }
+            await render("10-real-server-dark", RootView(), model: m, size: mainSize, dark: true)
+        }
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+Task { @MainActor in
+    await run()
+    exit(0)
+}
+app.run()

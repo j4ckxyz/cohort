@@ -1,0 +1,334 @@
+import Foundation
+
+// MARK: - Media in messages
+
+public enum MediaKind: String, Sendable, Hashable {
+    case image, video, audio, document, file
+
+    static func from(path: String) -> MediaKind {
+        let ext = (path as NSString).pathExtension.lowercased()
+        if MessageContent.imageExtensions.contains(ext) { return .image }
+        if MessageContent.videoExtensions.contains(ext) { return .video }
+        if ["mp3", "m4a", "ogg", "oga", "opus", "wav", "flac", "aac"].contains(ext) { return .audio }
+        if ["pdf", "md", "txt", "csv", "json", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "html", "htm", "rtf"].contains(ext) { return .document }
+        return .file
+    }
+}
+
+/// Something a message shows besides its text.
+public enum MediaRef: Hashable, Sendable, Identifiable {
+    /// An image Cohort can load: `https://…`, `data:image/…` or a local cached file.
+    case image(URL)
+    /// A video file Cohort can stream (`https://…/clip.mp4`).
+    case video(URL)
+    case youtube(id: String)
+    /// A file that lives on the Hermes host (`MEDIA:/home/…`, an uploaded attachment). The API
+    /// server has no file endpoint, so Cohort can only show it if it was captured from a live reply.
+    case serverFile(path: String, kind: MediaKind)
+
+    public var id: String {
+        switch self {
+        case .image(let u): "img:" + (u.scheme == "data" ? String(u.absoluteString.suffix(64)) : u.absoluteString)
+        case .video(let u): "vid:" + u.absoluteString
+        case .youtube(let id): "yt:" + id
+        case .serverFile(let p, _): "file:" + p
+        }
+    }
+}
+
+/// A message's text with its media pulled out, ready to render.
+public struct MessageContent: Equatable, Sendable {
+    public var text: String
+    public var media: [MediaRef]
+
+    public init(text: String, media: [MediaRef]) {
+        self.text = text
+        self.media = media
+    }
+
+    static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "avif", "tif", "tiff"]
+    static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi"]
+    static let maxMedia = 12
+
+    /// Pull images, videos and attachments out of `raw`:
+    ///  - `MEDIA:<path>` tags (how the agent attaches files) and `![alt](<path or url>)` images are
+    ///    removed from the text and shown as media.
+    ///  - Uploaded attachments (`[Image attached at: <path>]`, `[The user sent a document: …]`) become chips.
+    ///  - Bare image, video and YouTube links stay in the text and are also shown inline.
+    public static func extract(_ raw: String) -> MessageContent {
+        var text = raw
+        var media: [MediaRef] = []
+        func add(_ m: MediaRef) { if !media.contains(m) { media.append(m) } }
+
+        // Uploaded attachments (gateway framing on user messages).
+        text = replace(attachedRE, in: text) { g in
+            add(.serverFile(path: g[1], kind: MediaKind.from(path: g[1]) == .file ? .image : MediaKind.from(path: g[1])))
+            return ""
+        }
+        text = replace(sentFileRE, in: text) { g in
+            let declared = g[1].lowercased()
+            let kind: MediaKind = declared.contains("image") || declared.contains("photo") ? .image
+                : declared.contains("video") ? .video
+                : declared.contains("audio") || declared.contains("voice") ? .audio
+                : MediaKind.from(path: g[3]) == .file ? .document : MediaKind.from(path: g[3])
+            add(.serverFile(path: g[3], kind: kind))
+            return ""
+        }
+
+        // Markdown images.
+        text = replace(markdownImageRE, in: text) { g in
+            let target = g[2]
+            if let ref = ref(forImageTarget: target) { add(ref); return "" }
+            return g[0]
+        }
+
+        // MEDIA:<path> tags.
+        text = replace(mediaTagRE, in: text) { g in
+            let path = [g[1], g[2], g[3], g[4]].first { !$0.isEmpty } ?? ""
+            guard !path.isEmpty else { return g[0] }
+            add(.serverFile(path: path, kind: MediaKind.from(path: path)))
+            return ""
+        }
+
+        // Bare links: keep them in the text, show the media too.
+        for g in matches(urlRE, in: text) {
+            let s = g[0].trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?)]}'\"*_"))
+            guard let url = URL(string: s), let host = url.host?.lowercased() else { continue }
+            if let id = youTubeID(url: url, host: host) {
+                add(.youtube(id: id))
+                continue
+            }
+            let ext = url.pathExtension.lowercased()
+            if imageExtensions.contains(ext) { add(.image(url)) }
+            else if ["mp4", "mov", "m4v"].contains(ext) { add(.video(url)) }
+        }
+
+        text = text.replacingOccurrences(of: #"[ \t]+\n"#, with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return .init(text: text, media: Array(media.prefix(maxMedia)))
+    }
+
+    /// One line for a sidebar: framing, media tags and attachments removed ("Photo" if that's all
+    /// there was). Server previews are cut short, so half a `MEDIA:` path is dropped too.
+    public static func preview(_ raw: String) -> String {
+        let wrapper = MessageWrapper.parse(raw)
+        let content = extract(wrapper.body)
+        let text = content.text
+            .replacingOccurrences(of: #"MEDIA:\S*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\[(?:Image|Photo|Video|File|Audio) attached at:[^\]]*\]?"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        var line = text
+        if line.isEmpty, let first = content.media.first {
+            switch first {
+            case .image: line = "Photo"
+            case .video: line = "Video"
+            case .youtube: line = "YouTube video"
+            case .serverFile(_, let kind):
+                line = kind == .image ? "Photo" : kind == .video ? "Video" : kind == .audio ? "Audio" : "Attachment"
+            }
+        }
+        if case .cronDelivery(let job) = wrapper.kind { return job + (line.isEmpty ? "" : ": " + line) }
+        return line
+    }
+
+    /// `MEDIA:` paths in order of appearance (what the agent wrote while streaming).
+    public static func mediaTagPaths(in text: String) -> [String] {
+        matches(mediaTagRE, in: text).compactMap { g in [g[1], g[2], g[3], g[4]].first { !$0.isEmpty } }
+    }
+
+    /// The final reply from a live run has each image `MEDIA:` tag the server could read replaced by
+    /// `![image](data:…)`; tags it couldn't read stay as they were. Returns one entry per tag, in
+    /// order: the image bytes, or nil if the tag was left alone.
+    public static func resolvedMedia(in finalText: String) -> [(data: Data?, mime: String?)] {
+        var hits: [(Range<String.Index>, Data?, String?)] = []
+        for g in matchRanges(markdownImageRE, in: finalText) where g.groups[2].hasPrefix("data:") {
+            let (data, mime) = decodeDataURL(g.groups[2])
+            hits.append((g.range, data, mime))
+        }
+        for g in matchRanges(mediaTagRE, in: finalText) { hits.append((g.range, nil, nil)) }
+        return hits.sorted { $0.0.lowerBound < $1.0.lowerBound }.map { ($0.1, $0.2) }
+    }
+
+    public static func decodeDataURL(_ s: String) -> (Data?, String?) {
+        guard s.hasPrefix("data:"), let comma = s.firstIndex(of: ",") else { return (nil, nil) }
+        let header = s[s.index(s.startIndex, offsetBy: 5)..<comma]
+        let mime = header.split(separator: ";").first.map(String.init)
+        guard header.hasSuffix(";base64") else { return (nil, mime) }
+        return (Data(base64Encoded: String(s[s.index(after: comma)...]), options: .ignoreUnknownCharacters), mime)
+    }
+
+    /// Replace each `![…](data:…)` in a live reply with the `MEDIA:` tag it stood for, so the text
+    /// matches what the server stores.
+    public static func restoringMediaTags(in finalText: String, paths: [String]) -> String {
+        var i = 0
+        return replace(markdownImageRE, in: finalText) { g in
+            guard g[2].hasPrefix("data:") else { return g[0] }
+            defer { i += 1 }
+            return i < paths.count ? "MEDIA:" + paths[i] : g[0]
+        }
+    }
+
+    static func ref(forImageTarget target: String) -> MediaRef? {
+        let t = target.trimmingCharacters(in: CharacterSet(charactersIn: "<> "))
+        if t.hasPrefix("data:image/"), let url = URL(string: t) { return .image(url) }
+        if t.hasPrefix("http://") || t.hasPrefix("https://"), let url = URL(string: t) {
+            return MediaKind.from(path: url.path) == .video ? .video(url) : .image(url)
+        }
+        if t.hasPrefix("/") || t.hasPrefix("~/") || t.hasPrefix("file://") {
+            let path = t.hasPrefix("file://") ? (URL(string: t)?.path ?? t) : t
+            let kind = MediaKind.from(path: path)
+            return .serverFile(path: path, kind: kind == .file ? .image : kind)
+        }
+        return nil
+    }
+
+    static func youTubeID(url: URL, host: String) -> String? {
+        let idRE = #"^[A-Za-z0-9_-]{11}$"#
+        func valid(_ s: String?) -> String? { s.flatMap { $0.range(of: idRE, options: .regularExpression) != nil ? $0 : nil } }
+        if host == "youtu.be" { return valid(url.pathComponents.dropFirst().first) }
+        guard host == "youtube.com" || host.hasSuffix(".youtube.com") else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        if parts.first == "watch" {
+            return valid(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "v" }?.value)
+        }
+        if let first = parts.first, ["shorts", "live", "embed"].contains(first) { return valid(parts.dropFirst().first) }
+        return nil
+    }
+
+    // MARK: Patterns
+
+    private static let pathExts = (imageExtensions.union(videoExtensions)
+        .union(["mp3", "m4a", "ogg", "oga", "opus", "wav", "flac", "aac", "pdf", "md", "txt", "csv", "json", "zip", "html", "htm",
+                "doc", "docx", "xls", "xlsx", "ppt", "pptx", "svg"])).sorted().joined(separator: "|")
+    /// Mirrors Hermes' MEDIA_TAG_CLEANUP_RE: an optionally quoted or backticked absolute path.
+    static let mediaTagRE = try! NSRegularExpression(
+        pattern: #"[`"'*_]{0,3}MEDIA:\s*(?:`([^`\n]+)`|"([^"\n]+)"|'([^'\n]+)'|((?:~/|/)[^\s`"'*<>]+?\.(?:"# + pathExts + #")))(?=[\s`"'*_,;:)\]}\[]|$)[`"'*_]{0,3}"#,
+        options: [.caseInsensitive])
+    static let markdownImageRE = try! NSRegularExpression(pattern: #"!\[([^\]\n]*)\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+"[^"\n]*")?\s*\)"#)
+    static let attachedRE = try! NSRegularExpression(
+        pattern: #"\[(?:Image|Photo|Video|File|Audio) attached at: ([^\]\n]+)\](?:\n\[[^\]\n]{1,40}\])?"#, options: [.caseInsensitive])
+    static let sentFileRE = try! NSRegularExpression(
+        pattern: #"\[The user sent an? ([^:\]\n]{1,40}): '([^'\n]+)'\. It is saved at: (\S+?)\.?(?:\s[^\]]*)?\]"#)
+    static let urlRE = try! NSRegularExpression(pattern: #"https?://[^\s<>()\[\]"'`]+"#)
+
+    // MARK: Regex helpers
+
+    static func matches(_ re: NSRegularExpression, in s: String) -> [[String]] {
+        matchRanges(re, in: s).map(\.groups)
+    }
+
+    static func matchRanges(_ re: NSRegularExpression, in s: String) -> [(range: Range<String.Index>, groups: [String])] {
+        re.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap { m in
+            guard let r = Range(m.range, in: s) else { return nil }
+            let groups = (0..<m.numberOfRanges).map { i -> String in
+                Range(m.range(at: i), in: s).map { String(s[$0]) } ?? ""
+            }
+            return (r, groups)
+        }
+    }
+
+    static func replace(_ re: NSRegularExpression, in s: String, with transform: ([String]) -> String) -> String {
+        var out = ""
+        var cursor = s.startIndex
+        for m in matchRanges(re, in: s) {
+            out += s[cursor..<m.range.lowerBound]
+            out += transform(m.groups)
+            cursor = m.range.upperBound
+        }
+        out += s[cursor...]
+        return out
+    }
+}
+
+// MARK: - Gateway framing
+
+public enum GatewayFraming {
+    /// Strip the machine framing Hermes' chat gateways wrap around what you actually typed:
+    /// `[Triggering message id: …]` lines and `[OUT-OF-BAND USER MESSAGE …]` (a "steer" sent
+    /// while the agent was busy).
+    public static func strip(_ text: String) -> String {
+        var t = text
+        t = t.replacingOccurrences(of: #"(?m)^\[Triggering message id: [^\n]*\]\n*"#, with: "", options: .regularExpression)
+        if t.hasPrefix("[OUT-OF-BAND USER MESSAGE") {
+            var lines = t.components(separatedBy: "\n")
+            lines.removeFirst()
+            lines.removeAll { line in
+                line.hasPrefix("[/OUT-OF-BAND USER MESSAGE")
+                    || line.hasPrefix("Gateway message origin")
+                    || line.hasPrefix("Do not guess a reply destination")
+                    || (line.hasPrefix("{\"") && line.hasSuffix("}"))
+            }
+            t = lines.joined(separator: "\n")
+        }
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+// MARK: - Timeline events
+
+/// Rows the transcript shows as a small centred line rather than a bubble, matching Hermes' own TUI.
+public enum TimelineEvent: Equatable, Sendable {
+    case modelChanged
+    case resumed
+    case personalityChanged
+    case background(String)
+    case failedTurn(String)
+
+    public var text: String {
+        switch self {
+        case .modelChanged: "Model changed"
+        case .resumed: "Resumed an interrupted turn"
+        case .personalityChanged: "Personality changed"
+        case .background(let s), .failedTurn(let s): s
+        }
+    }
+
+    public var isWarning: Bool { if case .failedTurn = self { true } else { false } }
+}
+
+extension HermesMessage {
+    /// Hermes marks machinery turns with `display_kind`. Note the API server also stamps ordinary
+    /// messages you send through it as `internal_notification`, so that kind alone means nothing:
+    /// only text that *looks* like a notice ("[IMPORTANT: Background process …]") is treated as one.
+    public var timelineEvent: TimelineEvent? {
+        switch display_kind {
+        case "model_switch": return .modelChanged
+        case "auto_continue": return .resumed
+        case "personality_switch": return .personalityChanged
+        case "process_complete", "async_delegation_complete":
+            return .background(displayText ?? Self.noticeSummary(text) ?? "Background work finished")
+        case "failed_turn":
+            return .failedTurn(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "This turn didn’t finish." : text)
+        case "internal_notification":
+            return Self.isMachineryNotice(text) ? .background(displayText ?? Self.noticeSummary(text) ?? "Background update") : nil
+        default:
+            return nil
+        }
+    }
+
+    static func isMachineryNotice(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.hasPrefix("[IMPORTANT:") || t.hasPrefix("[ASYNC DELEGATION") || t.hasPrefix("[SYSTEM") || t.hasPrefix("[System:")
+            || t.range(of: #"^\[[a-z][a-z0-9_-]{1,30}\] "#, options: .regularExpression) != nil
+    }
+
+    static func noticeSummary(_ text: String) -> String? {
+        let lower = text.lowercased()
+        if lower.contains("async delegation") || lower.contains("subagent") {
+            if let n = text.range(of: #"(\d+) subagents?"#, options: .regularExpression) {
+                return "Background agents finished (\(text[n].split(separator: " ")[0]))"
+            }
+            return "Background agent finished"
+        }
+        if let r = text.range(of: #"(\d+) background process"#, options: .regularExpression) {
+            return "\(text[r].split(separator: " ")[0]) background processes finished"
+        }
+        if lower.contains("background process") { return "Background process finished" }
+        if let r = text.range(of: #"^\[([a-z][a-z0-9_-]{1,30})\] ([^\n]{1,80})"#, options: .regularExpression) {
+            return String(text[r]).replacingOccurrences(of: #"^\[([^\]]+)\] "#, with: "$1: ", options: .regularExpression)
+        }
+        return nil
+    }
+}
