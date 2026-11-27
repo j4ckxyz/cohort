@@ -332,6 +332,12 @@ public final class HermesClient: Sendable {
 
     /// Stream one agent turn. Picks the best transport the server supports.
     public func streamChat(sessionID: String, message: String, server: ServerInfo) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        streamChat(sessionID: sessionID, message: OutgoingMessage(text: message), server: server)
+    }
+
+    /// Stream one agent turn, with any images as `image_url` parts.
+    public func streamChat(sessionID: String, message outgoing: OutgoingMessage, server: ServerInfo) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        let message = outgoing.content
         switch server.tier {
         case .full:
             return sseStream(method: "POST", path: "/api/sessions/\(escape(sessionID))/chat/stream",
@@ -353,7 +359,7 @@ public final class HermesClient: Sendable {
             let body: [String: AnyEncodable] = [
                 "model": AnyEncodable(server.agentModelName),
                 "stream": AnyEncodable(true),
-                "messages": AnyEncodable([["role": "user", "content": message]]),
+                "messages": AnyEncodable([["role": AnyEncodable("user"), "content": AnyEncodable(message)]]),
             ]
             return sseStream(method: "POST", path: "/v1/chat/completions", body: body,
                              headers: ["X-Hermes-Session-Id": sessionID], parse: Self.parseCompletionsEvent)

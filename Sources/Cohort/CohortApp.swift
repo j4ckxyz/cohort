@@ -3,7 +3,17 @@ import SwiftUI
 
 @main
 struct CohortApp: App {
-    @State private var model = AppModel.live()
+    @State private var model: AppModel
+    /// Created at launch so Sparkle can schedule its background checks.
+    private let updater: Updater
+
+    init() {
+        let updater = Updater()
+        let model = AppModel.live()
+        model.updater = updater
+        self.updater = updater
+        _model = State(initialValue: model)
+    }
 
     var body: some Scene {
         Window("Cohort", id: "main") {

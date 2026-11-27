@@ -122,6 +122,7 @@ struct ConversationView: View {
     @Environment(AppModel.self) private var model
     @Bindable var conversation: ConversationState
     @FocusState private var composerFocused: Bool
+    @State private var dropTargeted = false
 
     var body: some View {
         let agent = conversation.agent
@@ -204,6 +205,18 @@ struct ConversationView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             Composer(conversation: conversation, focused: $composerFocused)
         }
+        .onDrop(of: [.fileURL, .image], isTargeted: $dropTargeted) { providers in
+            guard agent.server != nil else { return false }
+            conversation.attach(providers)
+            composerFocused = true
+            return true
+        }
+        .overlay {
+            if dropTargeted && agent.server != nil {
+                DropHighlight(tint: model.appearance.userBubble(bot: agent.tint))
+            }
+        }
+        .animation(.smooth(duration: 0.15), value: dropTargeted)
         .background {
             // Vertical only: the sidebar and inspector float over the window on macOS 26, and a
             // wallpaper running under them tints their glass.
@@ -234,6 +247,8 @@ private struct EmptyConversation: View {
             AgentAvatar(agent: agent, size: 64)
             Text(agent.displayName).font(.title2.weight(.semibold))
             Text("Send a message to start a new chat.").foregroundStyle(.secondary)
+            Text("Drop in pictures, PDFs and documents, or paste a screenshot, to share them.")
+                .font(.callout).foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 80)
@@ -714,43 +729,79 @@ struct Composer: View {
     @Environment(AppModel.self) private var model
     @Bindable var conversation: ConversationState
     var focused: FocusState<Bool>.Binding
+    @State private var importing = false
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            TextField("Message \(conversation.agent.displayName)", text: $conversation.draftText, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(1...8)
-                .focused(focused)
-                .onSubmit(send)
-                .padding(.vertical, 4)
-                .accessibilityLabel("Message")
-            if conversation.isBusy {
-                Button(action: conversation.stop) {
-                    GlassSymbol(systemName: "stop.fill", tint: model.appearance.userBubble(bot: conversation.agent.tint),
-                                size: 26, glyphScale: 0.36)
+        VStack(alignment: .leading, spacing: 6) {
+            if !conversation.draftAttachments.isEmpty || conversation.attachmentsLoading > 0 {
+                AttachmentStrip(conversation: conversation)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                Button { importing = true } label: {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut(".", modifiers: .command)
-                .help("Stop (⌘.)")
-                .accessibilityLabel("Stop")
-            } else {
-                Button(action: send) {
-                    if canSend {
-                        GlassSymbol(systemName: "arrow.up", tint: model.appearance.userBubble(bot: conversation.agent.tint), size: 26)
-                            .transition(.scale(0.8).combined(with: .opacity))
-                    } else {
-                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 26))
-                            .foregroundStyle(.quaternary)
-                            .frame(width: 26, height: 26)
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+                .disabled(conversation.agent.server == nil)
+                .help("Attach Files… (⇧⌘A)\nPictures, PDFs, documents and text files. You can also paste or drop them here.")
+                .accessibilityLabel("Attach Files")
+                TextField("Message \(conversation.agent.displayName)", text: $conversation.draftText, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...8)
+                    .focused(focused)
+                    .onSubmit(send)
+                    .padding(.vertical, 4)
+                    .accessibilityLabel("Message")
+                if conversation.isBusy {
+                    Button(action: conversation.stop) {
+                        GlassSymbol(systemName: "stop.fill", tint: model.appearance.userBubble(bot: conversation.agent.tint),
+                                    size: 26, glyphScale: 0.36)
                     }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(".", modifiers: .command)
+                    .help("Stop (⌘.)")
+                    .accessibilityLabel("Stop")
+                } else {
+                    Button(action: send) {
+                        if canSend {
+                            GlassSymbol(systemName: "arrow.up", tint: model.appearance.userBubble(bot: conversation.agent.tint), size: 26)
+                                .transition(.scale(0.8).combined(with: .opacity))
+                        } else {
+                            Image(systemName: "arrow.up.circle.fill").font(.system(size: 26))
+                                .foregroundStyle(.quaternary)
+                                .frame(width: 26, height: 26)
+                        }
+                    }
+                    .animation(.snappy(duration: 0.2), value: canSend)
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .help("Send (Return)")
+                    .accessibilityLabel("Send")
                 }
-                .animation(.snappy(duration: 0.2), value: canSend)
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .help("Send (Return)")
-                .accessibilityLabel("Send")
+            }
+            if let error = conversation.attachmentError {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(error).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button { withAnimation(.smooth) { conversation.attachmentError = nil } } label: {
+                        Image(systemName: "xmark").font(.caption2.weight(.bold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Dismiss")
+                }
+                .font(.caption)
+                .padding(.leading, 34)
+                .transition(.opacity)
             }
         }
+        .animation(.snappy(duration: 0.25), value: conversation.draftAttachments.isEmpty && conversation.attachmentsLoading == 0)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 20))
@@ -759,13 +810,28 @@ struct Composer: View {
         .padding(.top, 6)
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
+        .background { PasteInterceptor(handle: paste) }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result { conversation.attach(urls) }
+            focused.wrappedValue = true
+        }
+        .fileDialogMessage("Attach pictures, PDFs, documents or text files")
+        .fileDialogConfirmationLabel("Attach")
     }
 
-    private var canSend: Bool {
-        !conversation.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.agent.server != nil
-    }
+    private var canSend: Bool { conversation.canSend }
 
     private func send() {
         if canSend { conversation.send() }
+    }
+
+    /// Files or a picture on the clipboard: attach them. Plain text pastes as usual. Only when the
+    /// message field is focused, or no other text field is (a search field keeps its own paste).
+    private func paste(in window: NSWindow) -> Bool {
+        guard conversation.agent.server != nil else { return false }
+        guard focused.wrappedValue || !(window.firstResponder is NSText) else { return false }
+        guard conversation.attach(from: .general) else { return false }
+        focused.wrappedValue = true
+        return true
     }
 }

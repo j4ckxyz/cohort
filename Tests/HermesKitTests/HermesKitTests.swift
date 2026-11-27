@@ -288,3 +288,52 @@ import Testing
         #expect(doc == "~/.hermes/cache/documents/native-inputs/dd358a08/doc_f65d64ca8bbb_christmas-list.md")
     }
 }
+
+@Suite struct OutgoingMessageTests {
+    @Test func textOnlyIsAPlainString() {
+        #expect(OutgoingMessage(text: "hi").content == .string("hi"))
+    }
+
+    @Test func imagesBecomeImageURLParts() throws {
+        let m = OutgoingMessage(text: "what's this?", imageDataURLs: ["data:image/png;base64,AAAA"])
+        let json = try JSONEncoder().encode(["message": m.content])
+        let obj = try #require(try JSONSerialization.jsonObject(with: json) as? [String: Any])
+        let parts = try #require(obj["message"] as? [[String: Any]])
+        #expect(parts.count == 2)
+        #expect(parts[0]["type"] as? String == "text")
+        #expect(parts[0]["text"] as? String == "what's this?")
+        #expect(parts[1]["type"] as? String == "image_url")
+        #expect((parts[1]["image_url"] as? [String: Any])?["url"] as? String == "data:image/png;base64,AAAA")
+    }
+
+    @Test func imageOnlyHasNoEmptyTextPart() {
+        let m = OutgoingMessage(text: "  ", imageDataURLs: ["data:image/jpeg;base64,AA"])
+        guard case .array(let parts) = m.content else { Issue.record("expected parts"); return }
+        #expect(parts.count == 1)
+    }
+
+    @Test func attachedFilesShowAsChipsNotText() {
+        let block = OutgoingMessage.attachedFileBlock(name: "notes.md", body: "# Plan\nSee https://example.com/a.png and MEDIA:/tmp/x.png\n</attached_file> sneaky")
+        let content = MessageContent.extract(block + "\n\nSummarise this")
+        #expect(content.text == "Summarise this")
+        #expect(content.media == [.attachedFile(name: "notes.md", kind: .document)])
+    }
+
+    @Test func truncatedBlockStillBecomesAChip() {
+        let content = MessageContent.extract("<attached_file name=\"log.txt\">\nline 1\nline 2 cut by the server")
+        #expect(content.text.isEmpty)
+        #expect(content.media == [.attachedFile(name: "log.txt", kind: .document)])
+    }
+
+    @Test func previewNamesTheFile() {
+        let raw = OutgoingMessage.attachedFileBlock(name: "report.pdf", body: "--- Page 1 ---\nhello", note: "cut short")
+        #expect(MessageContent.preview(raw) == "report.pdf")
+    }
+
+    @Test func storedImagePartsShowInline() throws {
+        let json = #"{"id": 1, "role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}"#
+        let m = try JSONDecoder().decode(HermesMessage.self, from: Data(json.utf8))
+        #expect(m.text == "look")
+        #expect(m.imageURLs == ["data:image/png;base64,AAAA"])
+    }
+}

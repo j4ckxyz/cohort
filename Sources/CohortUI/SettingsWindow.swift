@@ -175,8 +175,47 @@ struct GeneralSettingsPane: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            SoftwareUpdateSection()
         }
         .settingsPane()
+    }
+}
+
+/// Cohort's own updates, from its GitHub releases.
+private struct SoftwareUpdateSection: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Section("Software Update") {
+            LabeledContent("Version") {
+                Text(Bundle.main.versionDescription).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            if let updater = model.updater {
+                Toggle(isOn: Binding(get: { updater.automaticallyChecksForUpdates },
+                                     set: { updater.automaticallyChecksForUpdates = $0 })) {
+                    Text("Check for updates automatically")
+                }
+                Toggle(isOn: Binding(get: { updater.automaticallyDownloadsUpdates },
+                                     set: { updater.automaticallyDownloadsUpdates = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Download and install updates automatically")
+                        Text("Updates install when you quit Cohort.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(!updater.automaticallyChecksForUpdates)
+                LabeledContent {
+                    Button("Check Now") { updater.checkForUpdates() }
+                        .disabled(!updater.canCheckForUpdates)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Releases come from GitHub")
+                        Text(updater.lastUpdateCheckDate.map { "Last checked \($0.formatted(.relative(presentation: .named)))" }
+                             ?? (updater.canCheckForUpdates ? "Not checked yet" : "Development builds don’t update"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
     }
 }
 

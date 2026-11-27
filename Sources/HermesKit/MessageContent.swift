@@ -25,6 +25,8 @@ public enum MediaRef: Hashable, Sendable, Identifiable {
     /// A file that lives on the Hermes host (`MEDIA:/home/…`, an uploaded attachment). The API
     /// server has no file endpoint, so Cohort can only show it if it was captured from a live reply.
     case serverFile(path: String, kind: MediaKind)
+    /// A document sent from Cohort, inlined as text in an `<attached_file>` block.
+    case attachedFile(name: String, kind: MediaKind)
 
     public var id: String {
         switch self {
@@ -32,6 +34,7 @@ public enum MediaRef: Hashable, Sendable, Identifiable {
         case .video(let u): "vid:" + u.absoluteString
         case .youtube(let id): "yt:" + id
         case .serverFile(let p, _): "file:" + p
+        case .attachedFile(let name, _): "sent:" + name
         }
     }
 }
@@ -59,6 +62,12 @@ public struct MessageContent: Equatable, Sendable {
         var text = raw
         var media: [MediaRef] = []
         func add(_ m: MediaRef) { if !media.contains(m) { media.append(m) } }
+
+        // Documents Cohort inlined. First, so links and MEDIA tags inside them aren't picked up.
+        text = replace(attachedFileRE, in: text) { g in
+            add(.attachedFile(name: g[1], kind: MediaKind.from(path: g[1]) == .file ? .document : MediaKind.from(path: g[1])))
+            return ""
+        }
 
         // Uploaded attachments (gateway framing on user messages).
         text = replace(attachedRE, in: text) { g in
@@ -125,6 +134,7 @@ public struct MessageContent: Equatable, Sendable {
             case .image: line = "Photo"
             case .video: line = "Video"
             case .youtube: line = "YouTube video"
+            case .attachedFile(let name, _): line = name
             case .serverFile(_, let kind):
                 line = kind == .image ? "Photo" : kind == .video ? "Video" : kind == .audio ? "Audio" : "Attachment"
             }
@@ -212,6 +222,9 @@ public struct MessageContent: Equatable, Sendable {
     static let sentFileRE = try! NSRegularExpression(
         pattern: #"\[The user sent an? ([^:\]\n]{1,40}): '([^'\n]+)'\. It is saved at: (\S+?)\.?(?:\s[^\]]*)?\]"#)
     static let urlRE = try! NSRegularExpression(pattern: #"https?://[^\s<>()\[\]"'`]+"#)
+    /// `OutgoingMessage.attachedFileBlock`. A block Hermes cut short (64 KiB cap) runs to the end.
+    static let attachedFileRE = try! NSRegularExpression(
+        pattern: #"<attached_file name="([^"\n]*)"[^>\n]*>[\s\S]*?(?:</attached_file>|\z)"#)
 
     // MARK: Regex helpers
 

@@ -313,6 +313,59 @@ func run() async {
             try? await Task.sleep(for: .seconds(5))
         }
 
+        // Attachments: files from the picker / Finder, a pasted screenshot, and ones Hermes can't take.
+        let fixtures = attachmentFixtures()
+        let at = await mockModel()
+        at.startNewChat(in: at.agents[0])
+        await render("40-attachments-composer", RootView(), model: at, size: mainSize) { m in
+            guard let c = m.conversation(for: m.selection) else { return }
+            c.attach([fixtures.photo, fixtures.notes, fixtures.pdf, fixtures.code])
+            let pb = NSPasteboard(name: .init("cohort-snapshot-\(UUID().uuidString)"))
+            pb.clearContents()
+            pb.setData(try? Data(contentsOf: fixtures.photo), forType: .png)
+            print("  paste picture → attached: \(c.attach(from: pb))")
+            pb.clearContents()
+            pb.setString("just text", forType: .string)
+            print("  paste text → attached: \(c.attach(from: pb)) (expect false)")
+            pb.clearContents()
+            pb.setString("Copied from a document", forType: .string)
+            pb.setData(NSImage(systemSymbolName: "photo", accessibilityDescription: nil)?.tiffRepresentation, forType: .tiff)
+            print("  paste rich text with picture → attached: \(c.attach(from: pb)) (expect false)")
+            while c.attachmentsLoading > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+            c.attach([fixtures.song])
+            while c.attachmentsLoading > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+            print("  refused mp3: \(c.attachmentError ?? "NOT REFUSED")")
+            c.attach([fixtures.binary])
+            while c.attachmentsLoading > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+            print("  refused binary: \(c.attachmentError ?? "NOT REFUSED")")
+            print("  attachments: " + c.draftAttachments.map { "\($0.name) [\($0.detail)]" }.joined(separator: ", "))
+            c.draftText = "Can you check these over?"
+        }
+        await render("41-attachments-sent", RootView(), model: at, size: mainSize) { m in
+            guard let c = m.conversation(for: m.selection) else { return }
+            c.attachmentError = nil
+            c.send()
+            while c.isBusy { try? await Task.sleep(for: .milliseconds(50)) }
+            if case .failed(let e) = c.phase { print("  send FAILED: \(e.fullMessage)") }
+            print("  reply: \(c.items.last?.text.prefix(80) ?? "-")")
+            await c.reload()   // the server's copy of the turn, not the optimistic bubble
+            let user = c.items.first { $0.role == .user }
+            print("  reloaded user turn: text=“\(user?.text ?? "-")” media=\(user?.media.map { String($0.id.prefix(18)) } ?? [])")
+            print("  sidebar title: \(c.title)")
+            try? await Task.sleep(for: .seconds(1))
+        }
+        // Text files only (no pictures) still go as a background run.
+        let tr = await mockModel()
+        tr.startNewChat(in: tr.agents[0])
+        await render("42-document-run", RootView(), model: tr, size: mainSize) { m in
+            guard let c = m.conversation(for: m.selection) else { return }
+            c.attach([fixtures.notes])
+            while c.attachmentsLoading > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+            c.send()
+            while c.isBusy { try? await Task.sleep(for: .milliseconds(50)) }
+            print("  document run reply: \(c.items.last?.text.prefix(60) ?? "-")")
+        }
+
         // A live reply that attaches a picture: it must still show after the transcript reloads.
         let lv = await mockModel()
         lv.appearance.backgroundReplies = false   // live pictures come with the session stream
@@ -429,3 +482,44 @@ Task { @MainActor in
     exit(0)
 }
 app.run()
+
+/// Sample files for the attachment scenes, written to a temporary folder.
+func attachmentFixtures() -> (photo: URL, notes: URL, pdf: URL, code: URL, song: URL, binary: URL) {
+    let dir = FileManager.default.temporaryDirectory.appending(path: "cohort-fixtures-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    // A 3000×2000 photo: large enough that it has to be scaled down.
+    let photo = dir.appending(path: "Cabin deck.png")
+    let size = NSSize(width: 3000, height: 2000)
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3000, pixelsHigh: 2000, bitsPerSample: 8, samplesPerPixel: 4,
+                               hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSGradient(colors: [.systemOrange, .systemPink, .systemIndigo])!.draw(in: NSRect(origin: .zero, size: size), angle: -60)
+    NSGraphicsContext.restoreGraphicsState()
+    try? rep.representation(using: .png, properties: [:])?.write(to: photo)
+
+    let notes = dir.appending(path: "trip-notes.md")
+    try? "# Weekend\n- Leave Friday 6pm\n- Dog food, firewood\n- Check https://example.com/map.png".write(to: notes, atomically: true, encoding: .utf8)
+    let code = dir.appending(path: "deploy.sh")
+    try? "#!/bin/sh\nrsync -avz --delete build/ server:/srv/www/\n".write(to: code, atomically: true, encoding: .utf8)
+
+    let pdf = dir.appending(path: "Booking confirmation.pdf")
+    var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+    if let ctx = CGContext(pdf as CFURL, mediaBox: &box, nil) {
+        for page in 1...2 {
+            ctx.beginPDFPage(nil)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: "Pine Hollow Cabin, booking page \(page)",
+                                                                          attributes: [.font: NSFont.systemFont(ofSize: 18)]))
+            ctx.textPosition = CGPoint(x: 72, y: 700)
+            CTLineDraw(line, ctx)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+    }
+    let song = dir.appending(path: "voice memo.mp3")
+    try? Data([0x49, 0x44, 0x33, 0x04, 0, 0, 0, 0]).write(to: song)
+    let binary = dir.appending(path: "firmware.bin")
+    try? Data([0x7F, 0x45, 0x4C, 0x46, 0, 1, 2, 0, 0, 0]).write(to: binary)
+    return (photo, notes, pdf, code, song, binary)
+}
+

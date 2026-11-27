@@ -1,182 +1,212 @@
-# Cohort
+<p align="center">
+  <img src="docs/icon.png" width="128" height="128" alt="Cohort app icon">
+</p>
 
-A native macOS 26+ client for [Hermes Agent](https://github.com/NousResearch/hermes-agent). Each Hermes
-profile is an agent in the sidebar. You can pin agents and browse their real conversations; cron runs and
-sub-agent sessions are hidden. You chat with streaming replies and can see each agent's scheduled routines.
+<h1 align="center">Cohort</h1>
 
-Cohort talks to the **Hermes API server** (`API_SERVER_ENABLED=true`, default port 8642, bearer
-`API_SERVER_KEY`), not the web dashboard. The in-app Help (and *Help ▸ Copy Setup Prompt*) has a prompt you
-can paste to your agent so it sets the server up for you.
+<p align="center">
+  <b>A native Mac app for your <a href="https://github.com/NousResearch/hermes-agent">Hermes</a> agents.</b><br>
+  Every bot in one sidebar, real conversations, streaming replies that keep going in the background,<br>
+  and the routines your agents run for you.
+</p>
 
-## Screenshots
+<p align="center">
+  <a href="https://github.com/j4ckxyz/cohort/releases/latest"><img src="https://img.shields.io/github/v/release/j4ckxyz/cohort?label=release&color=8b5cf6" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/macOS-26%2B-black?logo=apple" alt="macOS 26 or later">
+  <img src="https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white" alt="Swift 6.2">
+  <img src="https://img.shields.io/badge/Apple%20silicon%20%2B%20Intel-universal-555" alt="Universal app">
+</p>
 
-Rendered headlessly against the bundled mock server (`Scripts/mock_hermes_server.py`), so all the data is made up.
+<p align="center">
+  <a href="#install"><b>Install</b></a> ·
+  <a href="#features">Features</a> ·
+  <a href="#connect-to-hermes">Connect to Hermes</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="docs/DEVELOPING.md">Build from source</a>
+</p>
 
-| | |
-|---|---|
-| ![Main window, light](docs/screenshots/03-main-light.png) | ![Main window, dark](docs/screenshots/04-main-dark.png) |
-| Main window | Dark mode |
-| ![Working elsewhere](docs/screenshots/30a-working-elsewhere-dark.png) | ![Reply started from another client](docs/screenshots/32-remote-work.png) |
-| A reply keeps going while you read another chat | A reply started from Discord shows as working |
-| ![New bot setting up](docs/screenshots/21a-bot-setting-up.png) | ![New Bot sheet](docs/screenshots/20-new-bot-sheet.png) |
-| A new bot setting up in the background | New Bot |
-| ![Hide Personal Info](docs/screenshots/31-hide-personal-info.png) | ![Inline media](docs/screenshots/24-media-chat.png) |
-| Hide Personal Info | Photos, videos, YouTube and attachments inline |
-| ![Tool calls](docs/screenshots/12-tool-details.png) | ![Wallpaper, dark](docs/screenshots/17-themed-chat-dark.png) |
-| Tool calls | Chat wallpaper in dark mode |
-| ![Routines](docs/screenshots/15-routines-grid.png) | ![Routine detail](docs/screenshots/16-routine-detail.png) |
-| Routines | A routine and its runs |
-| ![Settings](docs/screenshots/18-settings-appearance.png) | ![Welcome](docs/screenshots/01-welcome.png) |
-| Appearance settings | First run |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png">
+    <img src="docs/hero-light.png" alt="Cohort's main window: agents in the sidebar, a chat with tool calls in the middle, and the agent's routines on the right" width="920">
+  </picture>
+</p>
 
-## Layout
+## Install
 
-| Path | What |
-|---|---|
-| `Sources/HermesKit` | API client: models, SSE, version negotiation, error mapping, session classifier |
-| `Sources/CohortUI` | SwiftUI views and app state (shared by the app and the snapshot tool) |
-| `Sources/Cohort` | `@main` app |
-| `Sources/CohortProbe` | `cohort-probe`: test HermesKit against a live server from the terminal |
-| `Sources/CohortSnapshot` | `cohort-snapshot`: render real UI states to PNGs without showing a window |
-| `Scripts/mock_hermes_server.py` | Mock API server (profiles, cron sessions, SSE, `--legacy`) |
-
-## Build & run
+**Recommended:** paste this into Terminal.
 
 ```sh
-Scripts/build-app.sh            # → build/Cohort.app (ad-hoc signed, sandboxed)
-open build/Cohort.app
+curl -fsSL https://raw.githubusercontent.com/j4ckxyz/cohort/main/install.sh | bash
 ```
 
-API keys: builds signed by an Apple developer team (`CODESIGN_IDENTITY=… Scripts/build-app.sh`) keep them in
-the login keychain. Local ad-hoc builds can't: the keychain trusts an app by a hash of its exact build, so
-every rebuild asked for your login password. Those builds store keys in `credentials.json` in Cohort's
-sandbox container instead (mode 0600, excluded from backups; macOS asks before another app reads a
-container). Keys saved in the keychain by older builds move over the first time they can be read without a
-prompt.
+It downloads the latest release, checks it against the release's checksums and its code signature,
+installs it in `/Applications` and opens it. Run it again any time to reinstall. ([Read the script](install.sh).)
 
-Only the Xcode Command Line Tools are required. Tests need the CLT Testing framework on the search path:
+**Or download it:** grab **Cohort.dmg** from the [latest release](https://github.com/j4ckxyz/cohort/releases/latest)
+and drag Cohort into Applications. Cohort isn't notarized by Apple yet, so the first time you open a
+downloaded copy macOS says it can't check it. Go to *System Settings ▸ Privacy & Security* and click
+**Open Anyway**. The Terminal install doesn't hit this: files fetched with `curl` aren't quarantined.
+
+**Updates are automatic.** Cohort checks GitHub once a day and installs new versions when you quit it.
+Change that, or check now, in *Settings ▸ General ▸ Software Update* (or *Cohort ▸ Check for Updates…*).
+
+**You'll need** macOS 26 Tahoe or later (Apple silicon or Intel) and a Hermes agent with its
+[API server](#connect-to-hermes) turned on.
+
+## Features
+
+- **Every bot in one place.** Each Hermes profile shows up as an agent with its own mascot and colour.
+  Cohort finds your other profiles on its own, and pinned agents stay at the top.
+- **Your real conversations.** Chats from Discord, Telegram, the CLI and the API, listed by agent.
+  Cron runs and sub-agent sessions are hidden, so only actual conversations show.
+- **Replies that keep going.** Switch chats, lose Wi-Fi or quit, and your agent finishes on the server.
+  A reply started somewhere else (say Discord) shows as *Working…* too.
+- **Send files and pictures.** Use the paperclip, drag them in, or paste a screenshot with ⌘V.
+  Pictures go to the model; PDFs, documents and code go as text.
+- **See what your agent did.** Tool calls fold up above each reply, with their arguments and results,
+  and failures flagged.
+- **Routines.** The scheduled jobs each agent runs, with their schedule in plain words, next and last
+  run, errors, *Run Now* and *Pause*, and every past run as a transcript.
+- **Pictures, video and links inline.** Images, `.mp4`s, YouTube (privacy-enhanced player) and website
+  icons next to links, all of which you can turn off.
+- **Make new bots.** *New Bot* (⇧⌘N) asks your main agent to create and configure a new profile, and
+  it appears in the sidebar when it's ready.
+- **Made for macOS 26.** Liquid Glass, Messages-style bubbles, chat wallpapers in light and dark, and
+  **Hide Personal Info** (⇧⌘H) for screenshots.
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/24-media-chat.png" alt="Pictures, video, YouTube and file attachments inline in a chat"></td>
+    <td><img src="docs/screenshots/15-routines-grid.png" alt="The Routines grid for an agent"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Pictures, video and attachments inline</sub></td>
+    <td align="center"><sub>Each agent's routines</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/12-tool-details.png" alt="Tool calls expanded above a reply"></td>
+    <td><img src="docs/screenshots/17-themed-chat-dark.png" alt="A chat with a wallpaper in dark mode"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Tool calls, with results</sub></td>
+    <td align="center"><sub>Wallpapers in dark mode</sub></td>
+  </tr>
+</table>
+
+## Connect to Hermes
+
+Cohort talks to the **Hermes API server**, which is off by default and separate from the web dashboard.
+
+1. **Let your agent set it up.** In Cohort, choose *Help ▸ Copy Setup Prompt for Your Agent* and send it
+   to your agent wherever you already talk to it. It turns on the API server, makes it reachable from
+   your Mac without exposing it to the internet (Tailscale Serve if you have it), and tells you what to
+   enter.
+2. **Sign in.** Enter the server address (port `8642` by default) and the key. Leave *Profile* empty for
+   your main agent. Cohort finds your other bots and asks for a key for any that need one.
+
+<details>
+<summary>Doing it by hand</summary>
+
+In `~/.hermes/.env` on the machine running Hermes:
 
 ```sh
-F=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
-L=/Library/Developer/CommandLineTools/Library/Developer/usr/lib
-swift test -Xswiftc -F$F -Xlinker -F$F -Xlinker -rpath -Xlinker $F -Xlinker -rpath -Xlinker $L
+API_SERVER_ENABLED=true
+API_SERVER_KEY=$(openssl rand -hex 32)   # paste the generated value; at least 16 characters
 ```
 
-## Headless verification
+Restart the gateway, then check it with `curl -s http://127.0.0.1:8642/health`. To reach it from your
+Mac privately, `tailscale serve --bg --https=8642 http://127.0.0.1:8642` works well. Each extra profile
+only accepts the `API_SERVER_KEY` in its own `~/.hermes/profiles/<name>/.env`.
+</details>
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph Mac["Your Mac"]
+        Cohort["Cohort"]
+    end
+    subgraph Server["Your server"]
+        API["Hermes API server<br/>:8642"]
+        P1["default"]
+        P2["profile: helix"]
+        P3["profile: …"]
+        API --- P1 & P2 & P3
+    end
+    GH["GitHub Releases"]
+    Cohort -- "HTTPS + API key<br/>sessions, runs, SSE, jobs" --> API
+    Cohort -. "daily update check<br/>(signed appcast)" .-> GH
+```
+
+- **One connection, many bots.** Every profile is served by the same API server under `/p/<name>/…`.
+  Cohort reads the profile list from the dashboard's public status, checks each one and reuses your key
+  where it works.
+- **Server-side runs.** On Hermes 0.23+, each message starts a run on the server. Cohort follows its event
+  stream, reconnects from the last event if it drops, and picks unfinished runs back up on the next launch.
+- **Works with older Hermes too.** Cohort checks what the server supports and falls back to plain
+  streaming chat, or chat-only without history on old builds, and says why if it can't connect.
+- **Polling, not push.** The API has no push for key-based clients, so Cohort checks for new messages
+  every few seconds while it's in front (less often in the background) and marks changed chats unread.
+
+The details (profile discovery, how media and attachments travel, which sessions are hidden) are in
+[How Cohort works](docs/HOW-IT-WORKS.md).
+
+## Privacy
+
+- Cohort talks to **your** Hermes server. There's no account, analytics or telemetry.
+- Other connections: website icons and web media in chats (both can be turned off in Settings), and the
+  daily update check to GitHub.
+- API keys stay on your Mac: in the login keychain for Developer ID builds, otherwise in a file only
+  Cohort can read inside its sandbox container (excluded from backups).
+- Updates are only installed if they're signed with this project's key.
+
+## FAQ
+
+<details>
+<summary><b>Why does macOS warn me about the downloaded app?</b></summary>
+
+Releases are signed but not notarized, because notarizing needs a paid Apple Developer ID. A browser
+download is quarantined, so Gatekeeper asks first: use *System Settings ▸ Privacy & Security ▸ Open
+Anyway*, or install with the Terminal command instead.
+</details>
+
+<details>
+<summary><b>Can I send any file?</b></summary>
+
+Pictures, and documents Cohort can turn into text: PDFs with text, Word and RTF documents, Markdown,
+plain text, code, CSV and JSON. Hermes' API has no file upload, so audio, video and archives can't be sent
+yet. Long documents are cut to what Hermes accepts in one message (64 KB of text).
+</details>
+
+<details>
+<summary><b>Do I need to keep Cohort open while my agent works?</b></summary>
+
+No, on Hermes 0.23 or later. Replies run on the server and Cohort catches up when you come back.
+Messages with pictures are the exception: those use the live stream, so quitting stops that reply.
+</details>
+
+<details>
+<summary><b>Where's my data, and how do I uninstall?</b></summary>
+
+Settings, keys and cached media are in `~/Library/Containers/app.cohort.mac`. Your conversations live
+on your Hermes server. To uninstall, quit Cohort and run
+`rm -rf /Applications/Cohort.app ~/Library/Containers/app.cohort.mac`.
+</details>
+
+## Build from source
 
 ```sh
-python3 Scripts/mock_hermes_server.py --port 18642 &           # full API
-python3 Scripts/mock_hermes_server.py --port 18643 --legacy &  # old build, chat-only
-swift run cohort-probe --sessions --jobs                       # uses .env (HERMES_API_ENDPOINT / HERMES_API_KEY)
-swift run cohort-snapshot --out /tmp/shots --mock http://127.0.0.1:18642 --legacy http://127.0.0.1:18643 --env .env
+git clone https://github.com/j4ckxyz/cohort && cd cohort
+Scripts/build-app.sh && open build/Cohort.app
 ```
 
-`.env` keys: `HERMES_API_ENDPOINT`, `HERMES_API_KEY`, optional `HERMES_PROFILE`, and `HERMES_KEY_<PROFILE>` for
-extra multiplexed profiles (each profile needs its own key).
+Only the Xcode Command Line Tools are needed. See [Developing Cohort](docs/DEVELOPING.md) for the
+project layout, tests, the mock Hermes server, the headless screenshot tool and how releases are made.
 
-The snapshot tool orders its windows in *below the desktop wallpaper* and captures them with ScreenCaptureKit,
-so nothing appears on screen (it needs Screen Recording permission for your terminal).
+## Acknowledgements
 
-## Compatibility
-
-`HermesClient.negotiate()` probes `/health`, `/v1/models` and `/v1/capabilities` and picks a tier:
-
-- **full**: `/api/sessions` history + `/api/sessions/{id}/chat/stream` (Hermes with `session_chat_streaming`)
-- **sessionsNoStreaming**: history + synchronous `/chat`
-- **chatOnly**: older builds; `/v1/chat/completions` with `X-Hermes-Session-Id`, no history browser
-
-Errors are specific: dashboard URL instead of API server, wrong key, wrong per-profile key, unknown profile,
-proxy 502 with nothing behind it, unreachable host, or an incompatible Hermes version.
-
-## Bots (profiles)
-
-Each Hermes profile is a separate agent, addressed as `/p/<name>/…` on the same API server. The REST API
-has no profile list and its sessions carry no profile field, so Cohort discovers bots like this:
-
-1. After any agent connects, read the dashboard's unauthenticated `GET /api/status` (same host, default
-   port, then `:9119`, then the API origin) for its `profiles` list, skipping `parked_profiles`.
-2. Confirm each name with `GET /p/<name>/health`, which needs no key: 200 means it exists, 404 means it doesn't.
-3. Try the key you already have. Profiles that hold the same key string accept it.
-4. Otherwise the bot appears as **Needs API key**, with a key field and a copyable prompt for your agent. A
-   profile only accepts the `API_SERVER_KEY` in `~/.hermes/profiles/<name>/.env`. New profiles have none,
-   and a newly written key works immediately without a restart.
-
-Removing a bot hides it from discovery. Adding it again via *Settings ▸ Advanced ▸ Connect Manually…* brings
-it back. Profile avatars live only on the gateway JSON-RPC surface (`profiles.get_asset`), which needs a
-dashboard token, so Cohort generates a glass mascot in the profile's Hermes colour: the same
-`hash*31 → hue, HSL 68%/58%` formula the Hermes desktop app uses, with violet `#8b5cf6` for `default`. A
-colour picked in Hermes (`profile.yaml ui_meta`) also needs that dashboard token, so it isn't read yet.
-
-**New Bot** (⇧⌘N, or the sidebar footer) asks your main agent, in a visible "Create bot" chat, to run
-`hermes profile create <name> --clone` and give the new profile the same `API_SERVER_KEY`. The API server
-has no create endpoint, so the agent does the work. The sheet closes as soon as the agent has been asked.
-The bot shows in the sidebar as "Setting up…" (click it to watch the chat) until `/p/<name>/health` answers,
-then it connects. Setup runs on the server, so you can keep working or quit Cohort meanwhile.
-
-## Background replies
-
-On servers with `/v1/runs` (Hermes 0.23+), every message is sent as a server-side run. The agent keeps
-going while you switch chats, lose the connection or quit Cohort. Cohort follows the run's event stream,
-reconnects from the last event if it drops, and on the next launch picks up runs that were still going.
-A busy agent's mascot glances around and blinks, its sidebar line reads "Working…", and the chat shows
-animated dots. That includes replies started elsewhere (Discord, another app): when a recently active
-chat's newest message is a tool call, a tool result or an unanswered message, the agent is still on it. Hermes doesn't inline attached pictures (`MEDIA:` tags) in run output, so those show as file
-chips. *Settings ▸ General ▸ Keep replies going in the background* switches back to the session stream,
-which shows them inline but stops the reply if Cohort quits (Hermes interrupts on disconnect).
-
-## Live updates
-
-The REST API has no push for API-key clients, so Cohort polls. While the app is frontmost it reads the
-newest 40 sessions every 4 s (20 s in the background) and does a full per-platform refresh every 60 s.
-Chats that changed get a blue unread dot. An open chat pulls in new messages, which animate in. Cron
-deliveries (`[Cron delivery: NAME]`) and replies to them appear as routine bubbles and quotes, not raw text.
-
-Chat lists page through every platform (`include_children=true`, so Discord chats that continued after a
-`session_reset` are kept). A weekly deep scan also finds platforms that aren't probed by default. Messages
-load 200 at a time, with **Load Earlier** for longer chats.
-
-## Media and message framing
-
-- **Your messages.** Hermes 0.23's API server stamps the user turns it receives as
-  `display_kind: internal_notification`, the same kind it uses for "[IMPORTANT: Background process …]"
-  nudges. Cohort does what Hermes' own TUI does: it hides only `hidden` rows and treats a row as a notice
-  only when its text looks like one. Notices, model switches and failed turns show as small centred lines.
-- **Framing.** Discord's `[Triggering message id: …]` lines and `[OUT-OF-BAND USER MESSAGE …]` steer wrappers
-  are stripped, so you see what you typed.
-- **Inline media.** Image links and `![…](…)` images show inline. Direct `.mp4/.mov` links play in AVKit's
-  player. YouTube links get a card (title via oEmbed) that plays YouTube's privacy-enhanced embed when you
-  press play. *Settings ▸ General ▸ Links & Media* turns web media off.
-- **Agent attachments.** The agent attaches files as `MEDIA:/path` on the Hermes host, and uploads are
-  saved as `[Image attached at: /path]`. The API server has no file endpoint, but in a *live* reply it
-  swaps each readable image tag for a `data:` image in `assistant.completed`. Cohort pairs those with the
-  streamed tags and keeps the bytes in Application Support (`Media/`), so the picture still shows after
-  the transcript reloads. Older attachments, and anything that isn't an image, show as a file chip.
-
-## Routines
-
-The inspector shows the next five routines. **Show All** opens a searchable grid; a routine shows its
-schedule (cron expressions in words), delivery target, last error, Run Now / Pause, and past runs as chat
-transcripts. Hermes 0.23.3's `title` filter is exact rather than substring, so runs are found by walking
-the cron history and matching the `<job name> · <date>` titles. Quiet runs that had nothing to report aren't
-saved as sessions, so they have no transcript.
-
-## Appearance
-
-*Settings ▸ Appearance* sets the colour of your bubbles (a preset, the system accent, or each bot's own
-colour) and a chat background (mesh-gradient presets, the bot's colour, or your own picture, with a dim
-slider). Like Messages, the default transcript is plain white or near-black, and wallpapers are pastel in
-light mode and deep tones in dark mode. They stay in the chat column, so the floating sidebar and inspector
-glass don't pick up their colour. Coloured icons and avatars put their colour under real Liquid Glass
-(`glassEffect`, clear rather than tinted, because tinted glass greys out in inactive windows).
-
-**Hide Personal Info** (toolbar eye, or ⇧⌘H) is for screenshots. It masks people's names (found on-device
-with NaturalLanguage), emails, phone numbers, postcodes, IP addresses, your servers' hostnames, usernames
-in paths and anything shaped like a key. Your bots' names stay. It's best effort: device names and
-details in pictures aren't caught.
-
-## Hidden sessions
-
-Hermes stores every run as a session. Cohort hides these from the sidebar (Settings or the inspector can show them):
-`source == "cron"`, ids `cron_<job>_<YYYYmmdd_HHMMSS>`, `end_reason` containing `cron`,
-`source` of `subagent`/`delegate`, `is_internal_child`, and sessions with no messages, preview or title.
-User forks (which also set `parent_session_id`) stay visible.
+Built for [Hermes Agent](https://github.com/NousResearch/hermes-agent) by Nous Research. Updates by
+[Sparkle](https://sparkle-project.org). The mascot colours follow Hermes' own formula, so your bots
+look the same as in the Hermes desktop app.

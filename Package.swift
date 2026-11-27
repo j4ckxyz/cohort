@@ -10,6 +10,10 @@ let package = Package(
         .executable(name: "cohort-snapshot", targets: ["CohortSnapshot"]),
         .executable(name: "cohort-probe", targets: ["CohortProbe"]),
     ],
+    dependencies: [
+        // Auto-update from GitHub Releases (appcast + EdDSA-signed zips).
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.7.0"),
+    ],
     targets: [
         // Networking + models for the Hermes API server. No UI, no AppKit.
         .target(name: "HermesKit"),
@@ -25,7 +29,7 @@ let package = Package(
         // The shipping app (thin @main wrapper).
         .executableTarget(
             name: "Cohort",
-            dependencies: ["CohortUI"],
+            dependencies: ["CohortUI", .product(name: "Sparkle", package: "Sparkle")],
             swiftSettings: [.defaultIsolation(MainActor.self)]
         ),
 

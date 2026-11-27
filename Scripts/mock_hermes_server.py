@@ -218,7 +218,12 @@ class H(BaseHTTPRequestHandler):
         body = {}
         if self.command in ("POST", "PATCH"):
             n = int(self.headers.get("Content-Length") or 0)
+            if n > 10_000_000:
+                return self.err(413, "Request body too large", "body_too_large")
             body = json.loads(self.rfile.read(n) or b"{}")
+            for key in ("message", "input"):
+                bad = validate_content(body.get(key))
+                if bad: return self.err(400, bad, "unsupported_content_type")
         name = "hermes-agent" if profile == "default" else profile
         SESSIONS.setdefault(profile, []); JOBS.setdefault(profile, [])
         if path == "/v1/models":
@@ -245,7 +250,7 @@ class H(BaseHTTPRequestHandler):
             if key: IDEMPOTENCY[key] = run["id"]
             # The user's turn is in the transcript as soon as the run is accepted.
             MESSAGES.setdefault(sid, []).append(("user", msg))
-            sess.update(message_count=sess["message_count"] + 1, last_active=time.time(), title=sess["title"] or msg[:40])
+            sess.update(message_count=sess["message_count"] + 1, last_active=time.time(), title=sess["title"] or describe(msg)[0][:40] or "Attachment")
             threading.Thread(target=run_worker, args=(self, run, profile, sid, sess, msg), daemon=True).start()
             return self.send_json({"run_id": run["id"], "status": "queued", "replayed": False}, 202)
         m = re.match(r"^/v1/runs/(run_[0-9a-f]+)(/events)?$", path)
@@ -347,10 +352,16 @@ class H(BaseHTTPRequestHandler):
         from urllib.parse import urlparse, parse_qs
         return {k: v[-1] for k, v in parse_qs(urlparse(self.path).query).items()}
 
-    def reply_for(self, text):
-        return "You said: “%s”. This is the mock Hermes server, so here is a canned reply with **markdown**, a list:\n\n- one\n- two\n\nand `inline code`." % text
+    def reply_for(self, msg):
+        typed, images, files = describe(msg)
+        got = []
+        if images: got.append("%d picture%s" % (images, "" if images == 1 else "s"))
+        if files: got.append("%s (%s)" % ("a file" if len(files) == 1 else "%d files" % len(files), ", ".join(files)))
+        prefix = "I got %s. " % " and ".join(got) if got else ""
+        return prefix + "You said: “%s”. This is the mock Hermes server, so here is a canned reply with **markdown**, a list:\n\n- one\n- two\n\nand `inline code`." % typed
 
     def maybe_create_profile(self, profile, msg):
+        if not isinstance(msg, str): return None
         m = re.search(r"hermes profile create ([a-z0-9][a-z0-9_-]*)", msg or "")
         if m:
             KEYS[m.group(1)] = KEYS[profile]   # --clone copies .env, so the new bot shares the key
@@ -360,7 +371,7 @@ class H(BaseHTTPRequestHandler):
     def remember(self, sid, sess, user, reply):
         MESSAGES.setdefault(sid, []).extend([("user", user), ("assistant", reply)])
         sess.update(message_count=sess["message_count"] + 2, preview=reply[:80], last_active=time.time(),
-                    title=sess["title"] or user[:40])
+                    title=sess["title"] or describe(user)[0][:40] or "Attachment")
 
     def sse_start(self):
         self.send_response(200)
@@ -378,7 +389,7 @@ class H(BaseHTTPRequestHandler):
         prof = re.match(r"^/p/([a-z0-9_-]+)/", self.path)
         reply = self.maybe_create_profile(prof.group(1) if prof else "default", msg) or self.reply_for(msg)
         final = reply
-        if re.search(r"picture|photo|sunset", msg, re.I):
+        if isinstance(msg, str) and re.search(r"picture|photo|sunset", msg, re.I):
             reply = "MEDIA:/home/ubuntu/.hermes/images/sunset.png\n\nHere's tonight's sunset from the cabin deck."
             png = base64.b64encode(open(os.path.join(ARGS.media_dir, "sunset.png"), "rb").read()).decode()
             final = reply.replace("MEDIA:/home/ubuntu/.hermes/images/sunset.png", "![image](data:image/png;base64,%s)" % png)
@@ -404,6 +415,34 @@ class H(BaseHTTPRequestHandler):
         self.close_connection = True
 
     do_GET = do_POST = do_PATCH = do_DELETE = do_HEAD = route
+
+def describe(msg):
+    """(typed text, image count, attached file names) for a string or content-part message."""
+    if isinstance(msg, list):
+        text = "\n".join(p.get("text", "") for p in msg if isinstance(p, dict) and p.get("type") == "text")
+        images = sum(1 for p in msg if isinstance(p, dict) and p.get("type") in ("image_url", "input_image"))
+    else:
+        text, images = msg or "", 0
+    files = re.findall(r'<attached_file name="([^"]*)"', text)
+    typed = re.sub(r'<attached_file[\s\S]*?(?:</attached_file>|\Z)\s*', "", text).strip()
+    return typed, images, files
+
+def validate_content(msg):
+    """Mirror Hermes' _normalize_multimodal_content: text + image_url parts only."""
+    if not isinstance(msg, list):
+        return None
+    for p in msg:
+        t = (p.get("type") or "") if isinstance(p, dict) else ""
+        if t in ("file", "input_file"):
+            return "Inline image inputs are supported, but uploaded files and document inputs are not supported on this endpoint."
+        if t in ("image_url", "input_image"):
+            ref = p.get("image_url")
+            url = ref.get("url") if isinstance(ref, dict) else ref
+            if not isinstance(url, str) or not (url.startswith("data:image/") or url.startswith("http")):
+                return "Image inputs must use http(s) URLs or data:image/... URLs."
+        elif t not in ("text", "input_text"):
+            return "Unsupported content part type %r." % t
+    return None
 
 def make_media(d):
     """Test images and a short H.264 clip, generated with ffmpeg on first run."""

@@ -21,7 +21,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>1000</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key>
@@ -42,6 +42,19 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<!-- Sparkle: updates come from the latest GitHub release (see .github/workflows/release.yml). -->
+	<key>SUFeedURL</key>
+	<string>https://github.com/j4ckxyz/cohort/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>gy8q3CeTQnHDaMMyFcRRP3yY3DNOjrmMVh5lDWRV2Zk=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<!-- Download updates quietly and install them when Cohort quits (switchable in Settings). -->
+	<key>SUAutomaticallyUpdate</key>
+	<true/>
+	<!-- Sandboxed: install through Sparkle's installer XPC service. -->
+	<key>SUEnableInstallerLauncherService</key>
+	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Cohort connects to Hermes agents running on your local network.</string>
 </dict>

@@ -101,6 +101,8 @@ public final class AppModel {
     public var showInspector = true
     public var presentingAddAgent = false
     public var presentingHelp = false
+    /// App updates (Sparkle in the shipping app; nil in previews and the snapshot tool).
+    public var updater: (any SoftwareUpdater)?
     public var presentingNewBot = false
     /// Agents whose chats are listed under them in the sidebar.
     public var expandedAgents: Set<UUID> = []

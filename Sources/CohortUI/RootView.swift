@@ -57,6 +57,12 @@ public struct CohortCommands: Commands {
     public init(model: AppModel) { self.model = model }
 
     public var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            if let updater = model.updater {
+                Button("Check for Updates…") { updater.checkForUpdates() }
+                    .disabled(!updater.canCheckForUpdates)
+            }
+        }
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") { SettingsWindowController.show(model: model) }
                 .keyboardShortcut(",")

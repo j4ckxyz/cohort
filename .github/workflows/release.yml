@@ -1,0 +1,118 @@
+# Builds, signs and publishes Cohort whenever a version goes up on GitHub:
+#   - push a tag:        git tag v0.2.0 && git push origin v0.2.0   (or Scripts/release.sh 0.2.0)
+#   - or publish a release (with a new v… tag) on github.com
+#   - or run it by hand from the Actions tab for an existing tag
+#
+# Each release gets Cohort.zip (install.sh + Sparkle updates), Cohort.dmg (browser download),
+# SHA256SUMS.txt and appcast.xml, which the app reads from releases/latest/download/appcast.xml.
+#
+# Secret: SPARKLE_PRIVATE_KEY, the EdDSA key matching SUPublicEDKey in Resources/Info.plist
+# (export it with: generate_keys --account cohort -x key.txt).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build, e.g. v0.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  SPARKLE_VERSION: "2.10.1"
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check the tag
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::Tags look like v1.2.3, got $TAG"; exit 1; }
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null | grep -qx Cohort.zip; then
+            echo "Release $TAG already has its build."
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/checkout@v4
+        if: env.SKIP != '1'
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Toolchain
+        if: env.SKIP != '1'
+        # The image's default Xcode (26.x on macos-26) brings Swift 6.2+ and the macOS 26 SDK.
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - uses: actions/cache@v4
+        if: env.SKIP != '1'
+        with:
+          path: .build
+          key: spm-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+          restore-keys: spm-${{ runner.os }}-
+
+      - name: Test
+        if: env.SKIP != '1'
+        run: swift test
+
+      - name: Build
+        if: env.SKIP != '1'
+        run: VERSION="${TAG#v}" UNIVERSAL=1 Scripts/build-app.sh release
+
+      - name: Release notes
+        if: env.SKIP != '1'
+        run: |
+          # A release made on github.com keeps its notes; a pushed tag gets GitHub's generated notes.
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body -q .body > notes.md 2>/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" -q .body > notes.md
+          fi
+          cat notes.md
+
+      - name: Package and sign the update
+        if: env.SKIP != '1'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          [[ -n "$SPARKLE_PRIVATE_KEY" ]] || { echo "::error::Add the SPARKLE_PRIVATE_KEY secret (see the top of this file)."; exit 1; }
+          curl -fsSL "https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz" -o "$RUNNER_TEMP/sparkle.tar.xz"
+          mkdir -p "$RUNNER_TEMP/sparkle" && tar -xf "$RUNNER_TEMP/sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
+          KEY_FILE="$RUNNER_TEMP/sparkle.key"
+          printf '%s' "$SPARKLE_PRIVATE_KEY" > "$KEY_FILE"
+          SPARKLE_BIN="$RUNNER_TEMP/sparkle/bin" SPARKLE_KEY_FILE="$KEY_FILE" Scripts/package-release.sh notes.md
+          rm -f "$KEY_FILE"
+
+      - name: Publish
+        if: env.SKIP != '1'
+        run: |
+          cd build/release
+          ASSETS=(Cohort.zip Cohort.dmg SHA256SUMS.txt appcast.xml)
+          PRERELEASE=()
+          [[ "$TAG" == *-* ]] && PRERELEASE=(--prerelease)
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber -R "$GITHUB_REPOSITORY"
+            # A draft left by an earlier run that failed part-way: publish it now it has its files.
+            if [[ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)" == "true" ]]; then
+              gh release edit "$TAG" --draft=false -R "$GITHUB_REPOSITORY"
+            fi
+          else
+            # Draft first, so releases/latest never points at a release without its files.
+            gh release create "$TAG" --draft --title "Cohort ${TAG#v}" --notes-file ../../notes.md \
+              "${PRERELEASE[@]}" -R "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" "${ASSETS[@]}" -R "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --draft=false -R "$GITHUB_REPOSITORY"
+          fi

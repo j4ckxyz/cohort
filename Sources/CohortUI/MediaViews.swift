@@ -48,6 +48,8 @@ struct MediaView: View {
             } else {
                 ServerFileChip(path: model.shown(path), kind: kind, host: model.shown(Self.shortHost(agent.account.endpoint.baseURL)))
             }
+        case .attachedFile(let name, let kind):
+            ServerFileChip(path: model.shown(name), kind: kind, host: "", sentFromCohort: true)
         }
     }
 }
@@ -346,6 +348,8 @@ struct ServerFileChip: View {
     let path: String
     let kind: MediaKind
     let host: String
+    /// A document Cohort sent as text, rather than a file stored on the server.
+    var sentFromCohort = false
 
     /// Hermes caches uploads as `doc_<hash>_<original name>`; show the original name.
     private var name: String {
@@ -371,7 +375,7 @@ struct ServerFileChip: View {
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text("\(style.label) on \(host)")
+                Text(sentFromCohort ? "\(style.label) · sent as text" : "\(style.label) on \(host)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -381,9 +385,11 @@ struct ServerFileChip: View {
         .padding(.vertical, 8)
         .frame(maxWidth: 320, alignment: .leading)
         .background(.fill.secondary, in: .rect(cornerRadius: 14, style: .continuous))
-        .help("\(path)\n\nThis file is on your Hermes server. Hermes’ API can’t send files afterwards, so Cohort only shows images the agent sends while you’re chatting here.")
+        .help(sentFromCohort
+              ? "\(path)\n\nCohort sent this document’s text with the message."
+              : "\(path)\n\nThis file is on your Hermes server. Hermes’ API can’t send files afterwards, so Cohort only shows images the agent sends while you’re chatting here.")
         .contextMenu {
-            Button("Copy Path") {
+            Button(sentFromCohort ? "Copy Name" : "Copy Path") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(path, forType: .string)
             }

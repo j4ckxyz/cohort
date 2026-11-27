@@ -8,5 +8,11 @@
 	<true/>
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
+	<!-- Sparkle's installer service, for updating a sandboxed app. -->
+	<key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
+	<array>
+		<string>app.cohort.mac-spks</string>
+		<string>app.cohort.mac-spki</string>
+	</array>
 </dict>
 </plist>
