@@ -18,7 +18,12 @@ git fetch --quiet origin main --tags
 ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || { echo "$TAG already exists." >&2; exit 1; }
 
 BUILD=$(Scripts/build-number.sh "$VERSION")
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $BUILD" Resources/Info.plist
+# Not PlistBuddy: it rewrites the whole file and drops its comments.
+for pair in "CFBundleShortVersionString=$VERSION" "CFBundleVersion=$BUILD"; do
+  /usr/bin/sed -i '' "/<key>${pair%%=*}<\\/key>/{n;s/>[^<]*</>${pair#*=}</;}" Resources/Info.plist
+done
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' -c 'Print :CFBundleVersion' Resources/Info.plist)" == "$VERSION"$'\n'"$BUILD" ]] \
+  || { echo "Couldn't set the version in Info.plist." >&2; exit 1; }
 
 git commit --quiet -am "Release $TAG"
 git tag -a "$TAG" -m "Cohort $VERSION"
