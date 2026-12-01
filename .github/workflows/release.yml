@@ -42,8 +42,10 @@ jobs:
       - name: Check the tag
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::Tags look like v1.2.3, got $TAG"; exit 1; }
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null | grep -qx Cohort.zip; then
-            echo "Release $TAG already has its build."
+          # Done only when it's published with every file: a run that failed part-way can be run again.
+          STATE=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets 2>/dev/null || echo '{}')
+          if jq -e '.isDraft == false and ((["Cohort.zip", "Cohort.dmg", "SHA256SUMS.txt", "appcast.xml"] - [.assets[].name]) | length == 0)' <<< "$STATE" >/dev/null; then
+            echo "Release $TAG is already published with its build."
             echo "SKIP=1" >> "$GITHUB_ENV"
           fi
 
@@ -68,7 +70,9 @@ jobs:
 
       - name: Test
         if: env.SKIP != '1'
-        run: swift test
+        run: |
+          Scripts/test-build-number.sh
+          swift test
 
       - name: Build
         if: env.SKIP != '1'

@@ -315,16 +315,18 @@ extension HermesMessage {
         case "failed_turn":
             return .failedTurn(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "This turn didn’t finish." : text)
         case "internal_notification":
-            return Self.isMachineryNotice(text) ? .background(displayText ?? Self.noticeSummary(text) ?? "Background update") : nil
+            return Self.isMachineryNotice(text, hasLabel: displayText != nil) ? .background(displayText ?? Self.noticeSummary(text) ?? "Background update") : nil
         default:
             return nil
         }
     }
 
-    static func isMachineryNotice(_ text: String) -> Bool {
+    /// A bare "[tag] " opening is only a notice when Hermes labelled the row: people type
+    /// "[todo] buy milk" too, and the API server stamps their messages with the same kind.
+    static func isMachineryNotice(_ text: String, hasLabel: Bool) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.hasPrefix("[IMPORTANT:") || t.hasPrefix("[ASYNC DELEGATION") || t.hasPrefix("[SYSTEM") || t.hasPrefix("[System:")
-            || t.range(of: #"^\[[a-z][a-z0-9_-]{1,30}\] "#, options: .regularExpression) != nil
+            || (hasLabel && t.range(of: #"^\[[a-z][a-z0-9_-]{1,30}\] "#, options: .regularExpression) != nil)
     }
 
     static func noticeSummary(_ text: String) -> String? {

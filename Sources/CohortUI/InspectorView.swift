@@ -61,6 +61,12 @@ private struct AgentInspector: View {
                 }
             }
 
+            if let session = model.conversation(for: model.selection)?.session, session.agentUsage {
+                UsageSection(session: session)
+            }
+
+            if agent.server?.canListSkills == true { AbilitiesSection(agent: agent) }
+
             Section {
                 LabeledContent("Recent hidden runs", value: "\(agent.automatedSessions.count)")
                 Toggle("Show scheduled & sub-agent runs", isOn: $model.showAutomatedRuns)
@@ -107,6 +113,75 @@ private struct AgentInspector: View {
         case .full: "Full (streaming)"
         case .sessionsNoStreaming: "Sessions (no streaming)"
         case .chatOnly: "Chat only (legacy)"
+        }
+    }
+}
+
+private extension HermesSession {
+    var agentUsage: Bool { (input_tokens ?? 0) + (output_tokens ?? 0) > 0 || cost != nil }
+}
+
+/// What the open chat has used so far.
+private struct UsageSection: View {
+    let session: HermesSession
+
+    var body: some View {
+        Section("This Chat") {
+            if let model = session.model, !model.isEmpty { LabeledContent("Model", value: model) }
+            row("Input", session.input_tokens)
+            row("Output", session.output_tokens)
+            row("Reasoning", session.reasoning_tokens)
+            row("Cache read", session.cache_read_tokens)
+            row("Cache written", session.cache_write_tokens)
+            if let cost = session.cost {
+                LabeledContent(cost.isEstimate ? "Estimated cost" : "Cost",
+                               value: cost.usd.formatted(.currency(code: "USD").precision(.fractionLength(cost.usd < 1 ? 4 : 2))))
+            }
+        }
+    }
+
+    @ViewBuilder private func row(_ label: LocalizedStringKey, _ n: Int?) -> some View {
+        if let n, n > 0 {
+            LabeledContent(label) { Text("\(n.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)))) tokens") }
+                .help(n.formatted())
+        }
+    }
+}
+
+/// The skills and toolsets this bot has.
+private struct AbilitiesSection: View {
+    @Environment(AppModel.self) private var model
+    let agent: AgentState
+
+    var body: some View {
+        Section("Abilities") {
+            if agent.skills == nil && agent.toolsets == nil {
+                Text("Not loaded").foregroundStyle(.secondary)
+            }
+            if let skills = agent.skills {
+                DisclosureGroup {
+                    ForEach(skills.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) { skill in
+                        entry(skill.name, skill.description)
+                    }
+                } label: { LabeledContent("Skills", value: skills.count.formatted()) }
+            }
+            if let toolsets = agent.toolsets {
+                DisclosureGroup {
+                    ForEach(toolsets.sorted { ($0.enabled ?? false ? 0 : 1, $0.name) < ($1.enabled ?? false ? 0 : 1, $1.name) }) { set in
+                        entry(set.label ?? set.name, set.enabled == false ? "Off" : set.configured == false ? "Not set up" : set.description)
+                            .foregroundStyle(set.enabled == false ? .secondary : .primary)
+                            .help((set.tools ?? []).joined(separator: ", "))
+                    }
+                } label: { LabeledContent("Toolsets", value: "\(toolsets.filter { $0.enabled != false }.count) of \(toolsets.count)") }
+            }
+        }
+        .task(id: agent.id) { await model.loadSkills(agent) }
+    }
+
+    private func entry(_ name: String, _ detail: String?) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(name)
+            if let detail, !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
         }
     }
 }

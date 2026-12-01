@@ -34,6 +34,9 @@ public struct OutgoingMessage: Sendable, Hashable {
 
     /// Hermes caps a turn's text at 64 KiB characters and silently cuts the rest.
     public static let maxTextLength = 65_536
+    /// `s`'s length as Hermes counts it (Unicode code points, not what looks like one character).
+    public static func length(_ s: String) -> Int { s.unicodeScalars.count }
+    public var isTooLong: Bool { Self.length(text) > Self.maxTextLength }
     /// Hermes rejects request bodies over 10 MB; leave room for JSON framing.
     public static let maxRequestBytes = 9_500_000
 

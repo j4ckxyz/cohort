@@ -9,11 +9,15 @@
 | `Sources/Cohort` | `@main` app and the Sparkle updater |
 | `Sources/CohortProbe` | `cohort-probe`: test HermesKit against a live server from the terminal |
 | `Sources/CohortSnapshot` | `cohort-snapshot`: render real UI states to PNGs without showing a window |
-| `Scripts/mock_hermes_server.py` | Mock API server (profiles, cron sessions, SSE, image parts, `--legacy`) |
+| `Tests/HermesKitTests` | Parsing, errors and requests |
+| `Tests/CohortUITests` | App state against the mock server, which the tests start themselves (needs `python3`) |
+| `Scripts/mock_hermes_server.py` | Mock API server (profiles, cron sessions, SSE, image parts, `--legacy`). `POST /_mock/set` makes it fail on purpose: see `CFG` in the script |
 | `Scripts/build-app.sh` | Build `build/Cohort.app` (version stamping, universal builds, Sparkle, signing) |
+| `Scripts/build-number.sh`, `Scripts/test-build-number.sh` | Build number for a version, and its tests |
 | `Scripts/package-release.sh`, `Scripts/appcast.py` | Zip, DMG, checksums and the signed Sparkle appcast for a release |
 | `Scripts/release.sh` | Bump the version, tag and push: CI does the rest |
 | `Scripts/frame-screenshot.swift` | Put a window screenshot on a backdrop for the README |
+| `Prototypes/GatewayProbe` | Throwaway gateway client and what it proved. Its own package; the app doesn't use it |
 | `install.sh` | The `curl … \| bash` installer |
 | `.github/workflows/release.yml` | Builds and publishes a release for every `v*` tag |
 
@@ -24,8 +28,8 @@ Scripts/build-app.sh            # → build/Cohort.app (ad-hoc signed, sandboxed
 open build/Cohort.app
 ```
 
-`VERSION=0.2.0` stamps a version (the build number is derived: 0.2.0 → 2000, so Sparkle's ordering
-follows the tags), `UNIVERSAL=1` builds for Apple silicon and Intel, and `Scripts/build-app.sh debug`
+`VERSION=0.2.0` stamps a version (the build number is derived so Sparkle's ordering follows the tags: 0.2.0
+→ 200099, and pre-releases below it: alpha N → 2000NN, beta N → 30+N, rc N → 60+N, N up to 29), `UNIVERSAL=1` builds for Apple silicon and Intel, and `Scripts/build-app.sh debug`
 makes a debug build. Debug builds never check for updates.
 
 API keys: builds signed by an Apple developer team (`CODESIGN_IDENTITY=… Scripts/build-app.sh`) keep them in
@@ -35,12 +39,15 @@ sandbox container instead (mode 0600, excluded from backups; macOS asks before a
 container). Keys saved in the keychain by older builds move over the first time they can be read without a
 prompt.
 
-Only the Xcode Command Line Tools are required. Tests need the CLT Testing framework on the search path:
+Building needs Swift 6.2 and the macOS 26 SDK. With only the Command Line Tools, the macOS 27 SDK fails
+(`SwiftUIMacros` plugin not found), so point `SDKROOT` at 26.5. Tests also need the Testing framework on the
+search path, and `python3` for the mock server:
 
 ```sh
+export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 F=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
 L=/Library/Developer/CommandLineTools/Library/Developer/usr/lib
-swift test -Xswiftc -F$F -Xlinker -F$F -Xlinker -rpath -Xlinker $F -Xlinker -rpath -Xlinker $L
+swift test --disable-keychain -Xswiftc -F$F -Xlinker -F$F -Xlinker -rpath -Xlinker $F -Xlinker -rpath -Xlinker $L
 ```
 
 ## Headless verification
@@ -74,8 +81,11 @@ That bumps `Resources/Info.plist`, commits, tags `v0.2.0` and pushes. Publishing
 4. creates the release as a draft, uploads the files, then publishes it, so
    `releases/latest/download/…` never points at a release that's missing them.
 
+If a run fails part-way, run it again: it only skips a release that's published with all four files, and it
+replaces files and publishes a draft an earlier run left behind.
+
 Tags with a suffix (`v0.3.0-beta.1`) become pre-releases, which `releases/latest` and so installed
-copies skip.
+copies skip. Someone who installed a beta by hand is offered the final, because its build number is higher.
 
 ### Updates
 

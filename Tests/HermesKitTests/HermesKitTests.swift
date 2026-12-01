@@ -337,3 +337,90 @@ import Testing
         #expect(m.imageURLs == ["data:image/png;base64,AAAA"])
     }
 }
+
+/// Regression tests for the bugs numbered in TODO.md.
+@Suite struct TodoBugTests {
+    @Test func profileAddressWithAVersionSuffix() throws {   // 16
+        for raw in ["https://host/p/name/v1", "https://host/p/name/v1/", "https://host/p/name"] {
+            let e = try HermesEndpoint.parse(raw)
+            #expect(e.profile == "name")
+            #expect(e.baseURL.absoluteString == "https://host")
+        }
+    }
+
+    private func user(_ content: String, extra: String = "") throws -> HermesMessage {
+        let json = #"{"id":1,"role":"user","display_kind":"internal_notification","content":"\#(content)"\#(extra)}"#
+        return try JSONDecoder().decode(HermesMessage.self, from: Data(json.utf8))
+    }
+
+    @Test func messageStartingWithATagIsNotANotice() throws {   // 17
+        #expect(try user("[todo] buy milk").timelineEvent == nil)
+        #expect(try user("[todo] buy milk").isConversational)
+        #expect(try user("[IMPORTANT: Background process proc_1 completed normally.]").timelineEvent != nil)
+    }
+
+    @Test func idsAreEscapedOnce() throws {   // 18
+        #expect(HermesEndpoint.encodeSegment("a b/c%d?e") == "a%20b%2Fc%25d%3Fe")
+        let e = HermesEndpoint(baseURL: URL(string: "https://h")!)
+        #expect(e.url("/api/sessions/\(HermesEndpoint.encodeSegment("a b/c"))").absoluteString == "https://h/api/sessions/a%20b%2Fc")
+    }
+
+    @Test func cronPreviewOnOneLineEndingInABracket() {   // 19
+        let w = MessageWrapper.parse("[Cron delivery: Daily Surf] See the [forecast]")
+        #expect(w.kind == .cronDelivery(job: "Daily Surf"))
+        #expect(w.body == "See the [forecast]")
+    }
+
+    @Test func chatRefusalsHaveTheirOwnError() {
+        let client = HermesClient(endpoint: HermesEndpoint(baseURL: URL(string: "https://h")!), apiKey: "k")
+        func map(_ status: Int, _ code: String) -> HermesError {
+            let r = HTTPURLResponse(url: URL(string: "https://h")!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            return client.mapStatus(r, data: Data(#"{"error":{"message":"x","code":"\#(code)"}}"#.utf8))
+        }
+        #expect(map(409, "permission_denied") == .readOnlyChat)
+        #expect(map(404, "run_not_found") == .runLost)
+        #expect(map(409, "stale_generation") == .server(status: 409, message: "x", code: "stale_generation"))
+        #expect(throws: HermesError.readOnlyChat) {
+            try HermesClient.parseSessionEvent(SSEEvent(event: "error", data: #"{"message":"permission_denied"}"#, id: nil))
+        }
+    }
+
+    @Test func runStatusesThatAreStillGoing() throws {   // 15, 26
+        func status(_ s: String) throws -> HermesClient.RunStatus {
+            try JSONDecoder().decode(HermesClient.RunStatus.self, from: Data(#"{"run_id":"r","status":"\#(s)"}"#.utf8))
+        }
+        for s in ["queued", "running", "waiting_for_approval", "stopping"] { #expect(try status(s).isActive) }
+        for s in ["completed", "failed", "cancelled", "interrupted", "unknown", "waiting_for_clarify"] { #expect(try !status(s).isActive) }
+        #expect(try status("unknown").isUnknown)
+    }
+
+    @Test func runEndings() throws {
+        func event(_ json: String) throws -> [ChatStreamEvent] {
+            try HermesClient.parseRunEvent(SSEEvent(event: nil, data: json, id: nil))
+        }
+        #expect(throws: HermesError.interrupted("restart")) { try event(#"{"event":"run.interrupted","error":"restart","seq":3}"#) }
+        #expect(try event(#"{"event":"replay.truncated","oldest_retained_seq":9}"#) == [.truncated])
+        #expect(try event(#"{"event":"run.completed","output":"done","pending_steer":"shorter","seq":4}"#)
+                == [.undeliveredSteer("shorter"), .checkpoint(4), .final("done"), .completed])
+    }
+
+    @Test func pendingControlsBecomePrompts() throws {
+        let json = #"""
+        {"run_id":"r","status":"waiting_for_approval","execution_generation":7,"pending_controls":[
+          {"kind":"approval","prompt_id":"p1","execution_generation":7,"command":"ls","description":"List","choices":["once","deny"]},
+          {"kind":"clarify","prompt_id":"p2","execution_generation":7,"question":"Which?","choices":["A","B"],"multi_select":true},
+          {"kind":"sudo","prompt_id":"p3"}]}
+        """#
+        let s = try JSONDecoder().decode(HermesClient.RunStatus.self, from: Data(json.utf8))
+        let prompts = try #require(s.pending_controls)
+        #expect(prompts.map(\.kind) == [.approval, .clarify])
+        #expect(prompts.map(\.requestID) == ["p1", "p2"] && prompts.map(\.generation) == [7, 7])
+        #expect(prompts[1].multiSelect && prompts[1].choices == ["A", "B"])
+    }
+
+    @Test func messageLengthCountsLikeHermes() {
+        #expect(OutgoingMessage.length("👩‍👩‍👧") == 5)   // one character on screen, five code points
+        #expect(OutgoingMessage(text: String(repeating: "x", count: OutgoingMessage.maxTextLength)).isTooLong == false)
+        #expect(OutgoingMessage(text: String(repeating: "👩‍👩‍👧", count: OutgoingMessage.maxTextLength / 4)).isTooLong)
+    }
+}

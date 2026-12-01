@@ -60,17 +60,24 @@ Change that, or check now, in *Settings ▸ General ▸ Software Update* (or *Co
 - **Every bot in one place.** Each Hermes profile shows up as an agent with its own mascot and colour.
   Cohort finds your other profiles on its own, and pinned agents stay at the top.
 - **Your real conversations.** Chats from Discord, Telegram, the CLI and the API, listed by agent.
-  Cron runs and sub-agent sessions are hidden, so only actual conversations show.
+  Cron runs and sub-agent sessions are hidden, so only actual conversations show. Rename and pin them too.
+  Current Hermes only takes API-key messages in chats the API started, so you can read the others but not
+  reply ([why](docs/HOW-IT-WORKS.md#chats-you-can-only-read)).
 - **Replies that keep going.** Switch chats, lose Wi-Fi or quit, and your agent finishes on the server.
   A reply started somewhere else (say Discord) shows as *Working…* too.
 - **Send files and pictures.** Use the paperclip, drag them in, or paste a screenshot with ⌘V.
   Pictures go to the model; PDFs, documents and code go as text.
 - **See what your agent did.** Tool calls fold up above each reply, with their arguments and results,
-  and failures flagged.
+  and failures flagged. Code blocks and tables are laid out properly.
+- **Stay in charge.** Approve or deny commands, answer your agent's questions, add to a reply while it's
+  being written, and pick the model and reasoning effort for each chat. (Needs a recent Hermes.)
+- **Know when something happens.** Notifications for new messages and for agents waiting on you, and a
+  Dock badge for unread chats.
 - **Routines.** The scheduled jobs each agent runs, with their schedule in plain words, next and last
-  run, errors, *Run Now* and *Pause*, and every past run as a transcript.
-- **Pictures, video and links inline.** Images, `.mp4`s, YouTube (privacy-enhanced player) and website
-  icons next to links, all of which you can turn off.
+  run, errors, *Run Now* and *Pause*, and every past run as a transcript. Create, edit and delete them too.
+- **Pictures, video and links inline.** Images, `.mp4`s and YouTube (privacy-enhanced player) load from the
+  web when you click them. Settings can load them automatically and add website icons next to links.
+- **Skills, tokens and cost.** The inspector lists what each agent can do and what a chat has used.
 - **Make new bots.** *New Bot* (⇧⌘N) asks your main agent to create and configure a new profile, and
   it appears in the sidebar when it's ready.
 - **Made for macOS 26.** Liquid Glass, Messages-style bubbles, chat wallpapers in light and dark, and
@@ -156,8 +163,9 @@ The details (profile discovery, how media and attachments travel, which sessions
 ## Privacy
 
 - Cohort talks to **your** Hermes server. There's no account, analytics or telemetry.
-- Other connections: website icons and web media in chats (both can be turned off in Settings), and the
-  daily update check to GitHub.
+- Other connections: web media you click, the daily update check to GitHub and, if you turn them on,
+  website icons and automatic web media. Those two are off by default because a message your agent was
+  tricked into writing could use a web address to leak information.
 - API keys stay on your Mac: in the login keychain for Developer ID builds, otherwise in a file only
   Cohort can read inside its sandbox container (excluded from backups).
 - Updates are only installed if they're signed with this project's key.
@@ -202,7 +210,8 @@ git clone https://github.com/j4ckxyz/cohort && cd cohort
 Scripts/build-app.sh && open build/Cohort.app
 ```
 
-Only the Xcode Command Line Tools are needed. See [Developing Cohort](docs/DEVELOPING.md) for the
+You need Swift 6.2 and the macOS 26 SDK; the macOS 27 SDK needs Xcode, not just the Command Line Tools
+([details](docs/DEVELOPING.md#build--run)). See [Developing Cohort](docs/DEVELOPING.md) for the
 project layout, tests, the mock Hermes server, the headless screenshot tool and how releases are made.
 
 ## Acknowledgements

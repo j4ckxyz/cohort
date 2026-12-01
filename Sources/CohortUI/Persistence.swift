@@ -218,13 +218,42 @@ public final class AccountStore {
 
     private var accountsURL: URL? { directory?.appending(path: "agents.json") }
 
+    /// What went wrong reading the agent list, if anything, for telling the user.
+    public private(set) var loadProblem: String?
+    /// The list on disk couldn't be read or copied aside: writing would destroy it.
+    private var keepFile = false
+
+    /// The saved agents. Entries that can't be read are skipped, after copying the file aside.
     public func loadAccounts() -> [AgentAccount] {
-        guard let url = accountsURL, let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([AgentAccount].self, from: data)) ?? []
+        loadProblem = nil
+        keepFile = false
+        guard let url = accountsURL, FileManager.default.fileExists(atPath: url.path) else { return [] }
+        guard let data = try? Data(contentsOf: url) else {
+            keepFile = true
+            loadProblem = "Cohort’s list of agents (\(url.lastPathComponent)) couldn’t be opened. Changes won’t be saved until it can, so nothing is lost."
+            return []
+        }
+        if let accounts = try? JSONDecoder().decode([AgentAccount].self, from: data) { return accounts }
+        struct Maybe: Decodable {
+            var account: AgentAccount?
+            init(from decoder: Decoder) throws { account = try? AgentAccount(from: decoder) }
+        }
+        let readable = ((try? JSONDecoder().decode([Maybe].self, from: data)) ?? []).compactMap(\.account)
+        let stamp = Date.now.formatted(.verbatim("\(year: .defaultDigits)\(month: .twoDigits)\(day: .twoDigits)-\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased))\(minute: .twoDigits)\(second: .twoDigits)",
+                                                 timeZone: .current, calendar: .init(identifier: .gregorian)))
+        let backup = url.deletingLastPathComponent().appending(path: "agents-unreadable-\(stamp).json")
+        do {
+            try data.write(to: backup)
+            loadProblem = "Cohort’s list of agents was damaged. \(readable.isEmpty ? "None of it could be read" : "\(readable.count) could be read"). The original is kept as \(backup.lastPathComponent)."
+        } catch {
+            keepFile = true
+            loadProblem = "Cohort’s list of agents was damaged and couldn’t be backed up. Changes won’t be saved, so nothing is overwritten."
+        }
+        return readable
     }
 
     public func saveAccounts(_ accounts: [AgentAccount]) {
-        guard let url = accountsURL, let data = try? JSONEncoder().encode(accounts) else { return }
+        guard !keepFile, let url = accountsURL, let data = try? JSONEncoder().encode(accounts) else { return }
         try? data.write(to: url, options: .atomic)
     }
 

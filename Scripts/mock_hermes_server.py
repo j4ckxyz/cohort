@@ -10,12 +10,40 @@ Usage:
 
   --legacy     behave like an old build: no /v1/capabilities, no /api/sessions (chat-only tier)
   --no-stream  capabilities without session_chat_streaming (sessions + sync chat tier)
+  --port 0     pick a free port (printed on the first line)
+  --no-media   don't generate test pictures and clips
+
+Failure scenarios: POST /_mock/set (no auth) with any of the keys in CFG below, e.g.
+  curl -d '{"enforce_origin": true}' localhost:18642/_mock/set
+Used by Tests/CohortUITests.
 
 Keys: default=mock-default-key-0001  helix=mock-helix-key-0002  sidequest-content=mock-sidequest-key-03
       ops-bot has none. GET /api/status (no auth) lists profiles like the dashboard's public status.
 """
-import argparse, base64, json, os, re, shutil, subprocess, threading, time, uuid
+import argparse, base64, json, os, re, shutil, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# What the server should get wrong. Changed at runtime with POST /_mock/set.
+CFG = {
+    "enforce_origin": False,   # 409 permission_denied for chats the API didn't start (and advertise run_unknown_resolution)
+    "late_refusal": False,     # with enforce_origin: refuse inside the opened chat stream, as Hermes does
+    "reject_runs": 0,          # refuse this many run submits with HTTP 400
+    "lose_run": False,         # forget a run right after accepting it (404 run_not_found)
+    "unknown_run": False,      # the run ends as "unknown"
+    "drop_stream": 0,          # close a chat stream after this many words
+    "tool_calls": 0,           # tool calls in a run's turn (two rows each)
+    "approval": False,         # a run stops to ask for approval
+    "clarify": False,          # a run stops to ask a question (only in pending_controls)
+    "hold_run": False,         # a run keeps going until this is cleared or it is stopped
+    "pending_steer": "",       # a run hands this steer text back undelivered
+    "truncate_replay": False,  # run events start with replay.truncated
+    "slow_submit": 0, "slow_messages": 0, "slow_chat": 0, "slow_sessions": 0, "run_status_error": 0,
+    "fail_source": "",         # HTTP 500 for GET /api/sessions?source=<this>, whose chats aren't among the newest
+    "slow": 0,                 # seconds before answering anything
+    "offline": False,          # HTTP 503 for everything
+}
+# What clients sent, for tests: GET /_mock/log
+LOG = {"runs": [], "stops": [], "approvals": [], "answers": [], "steers": [], "resolved": [], "model": [], "jobs": []}
 
 # ops-bot exists but has no key yet (new profiles start keyless and fail closed with 401).
 KEYS = {"default": "mock-default-key-0001", "helix": "mock-helix-key-0002", "sidequest-content": "mock-sidequest-key-03", "ops-bot": None}
@@ -24,7 +52,9 @@ NOW = time.time()
 def S(id, source, title, mins_ago, count, preview, end_reason=None, parent=None):
     return {"id": id, "source": source, "title": title, "started_at": NOW - mins_ago * 60 - 600,
             "last_active": NOW - mins_ago * 60, "message_count": count, "preview": preview,
-            "end_reason": end_reason, "parent_session_id": parent, "pinned": False, "archived": False, "hidden": False}
+            "end_reason": end_reason, "parent_session_id": parent, "pinned": False, "archived": False, "hidden": False,
+            "model": "hermes-4", "input_tokens": count * 2400, "output_tokens": count * 310, "cache_read_tokens": count * 1800,
+            "reasoning_tokens": count * 40, "estimated_cost_usd": round(count * 0.0123, 4)}
 
 SESSIONS = {
     "default": [
@@ -145,14 +175,44 @@ def run_worker(handler, run, profile, sid, sess, msg):
         run_push(run, "tool.started", tool="web_search", preview="searching…"); time.sleep(0.3)
         run_push(run, "tool.completed", tool="web_search", duration=0.3, error=False)
     reply = handler.maybe_create_profile(profile, msg) or handler.reply_for(msg)
+    for i in range(CFG["tool_calls"]):
+        call = "call_%s_%d" % (run["id"][-6:], i)
+        MESSAGES.setdefault(sid, []).append(("assistant", "", CALL(call, "terminal", {"command": "step %d" % i})))
+        MESSAGES[sid].append(("tool", json.dumps({"output": "ok", "exit_code": 0}), RESULT(call, "terminal")))
+    if CFG["approval"]:
+        ask(run, {"kind": "approval", "prompt_id": "apr_1", "command": "rm -rf build", "description": "Deletes files",
+                  "choices": ["once", "deny", "session", "always"]}, push=True)
+    if CFG["clarify"]:
+        ask(run, {"kind": "clarify", "prompt_id": "clr_1", "question": "Which colour?", "choices": ["Red", "Blue"],
+                  "multi_select": False}, push=False)
     if re.search(r"slow", msg or "", re.I):
         time.sleep(6)
+    while CFG["hold_run"] and not run["stop"]:
+        time.sleep(0.02)
+    if run["stop"]:
+        return run_push(run, "run.cancelled", completed=False, partial=False, interrupted=True)
+    if CFG["unknown_run"] and not run.get("resolved"):
+        run["status"] = "unknown"
+        with RUNS_LOCK: RUNS_LOCK.notify_all()
+        return
+    extra = {"pending_steer": CFG["pending_steer"]} if CFG["pending_steer"] else {}
     for word in re.findall(r"\S+\s*", reply):
         run_push(run, "message.delta", delta=word); time.sleep(0.03)
     MESSAGES.setdefault(sid, []).append(("assistant", reply))
     sess.update(message_count=sess["message_count"] + 1, preview=reply[:80], last_active=time.time())
     run["output"] = reply
-    run_push(run, "run.completed", output=reply, completed=True, partial=False, interrupted=False)
+    run_push(run, "run.completed", output=reply, completed=True, partial=False, interrupted=False, **extra)
+
+def ask(run, prompt, push):
+    """Park the run on a prompt until it's answered (or the run is stopped)."""
+    prompt = dict(prompt, execution_generation=run["generation"])
+    run["controls"] = [prompt]
+    if prompt["kind"] == "approval": run["status"] = "waiting_for_approval"
+    if push: run_push(run, prompt["kind"] + ".request", **prompt)
+    while run["controls"] and not run["stop"]:
+        time.sleep(0.02)
+    run["status"] = "running"
+    run_push(run, prompt["kind"] + ".settled", prompt_id=prompt["prompt_id"])
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -170,7 +230,28 @@ class H(BaseHTTPRequestHandler):
         self.send_json({"error": {"message": msg, "type": "invalid_request_error", "code": code}}, status)
 
     def route(self):
-        path = self.path.split("?")[0]
+        from urllib.parse import unquote
+        path = unquote(self.path.split("?")[0])
+        if path == "/_mock/set":
+            change = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            unknown = set(change) - set(CFG)
+            if unknown: return self.err(400, "unknown settings: %s" % ", ".join(sorted(unknown)))
+            CFG.update(change)
+            return self.send_json(CFG)
+        if path == "/_mock/log":
+            return self.send_json(LOG)
+        if path == "/_mock/say":
+            # A message arriving in a chat from somewhere else (Discord, another device).
+            q = self.query()
+            prof, sid = q.get("profile", "default"), q.get("session")
+            sess = next(s for s in SESSIONS[prof] if s["id"] == sid)
+            MESSAGES.setdefault(sid, []).append((q.get("role", "assistant"), q.get("text", "hello")))
+            sess.update(message_count=sess["message_count"] + 1, last_active=time.time(), preview=q.get("text", "hello")[:80])
+            return self.send_json({"ok": True})
+        time.sleep(CFG["slow"])
+        if CFG["offline"]:
+            if self.command in ("POST", "PATCH"): self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            return self.err(503, "offline")
         if path.startswith("/_media/"):
             name = os.path.basename(path)
             f = os.path.join(ARGS.media_dir, name)
@@ -230,7 +311,9 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"object": "list", "data": [{"id": name, "object": "model", "owned_by": "hermes", "parent": None}]})
         if path == "/v1/capabilities" and not ARGS.legacy:
             feats = {"session_chat": True, "session_chat_streaming": not ARGS.no_stream, "chat_completions": True,
-                     "run_submission": not ARGS.no_runs, "run_events_sse": not ARGS.no_runs, "run_status": not ARGS.no_runs}
+                     "run_submission": not ARGS.no_runs, "run_events_sse": not ARGS.no_runs, "run_status": not ARGS.no_runs,
+                     "run_steer": not ARGS.no_runs, "run_approval_response": not ARGS.no_runs, "model_options": True, "skills_api": True,
+                     "run_unknown_resolution": CFG["enforce_origin"] or CFG["unknown_run"]}
             return self.send_json({"object": "hermes.api_server.capabilities", "platform": "hermes-agent", "model": name,
                                    "features": feats, "endpoints": {"jobs": {"method": "GET", "path": "/api/jobs"}}})
         if path == "/v1/chat/completions":
@@ -244,33 +327,70 @@ class H(BaseHTTPRequestHandler):
             sess = next((s for s in SESSIONS[profile] if s["id"] == sid), None)
             if not sess:
                 return self.err(404, "Session not found", "session_not_found")
+            if self.foreign(sess): return self.err(409, "permission_denied", "permission_denied")
+            if CFG["reject_runs"] > 0:
+                CFG["reject_runs"] -= 1
+                return self.err(400, "The mock server refused this run", "invalid_params")
+            LOG["runs"].append(body)
             msg = body.get("input") or ""
-            run = {"id": "run_" + uuid.uuid4().hex, "status": "queued", "events": [], "seq": -1, "session_id": sid, "output": None}
+            run = {"id": "run_" + uuid.uuid4().hex, "status": "queued", "events": [], "seq": -1, "session_id": sid, "output": None,
+                   "stop": False, "controls": [], "generation": len(RUNS) + 1}
+            time.sleep(CFG["slow_submit"])
             RUNS[run["id"]] = run
             if key: IDEMPOTENCY[key] = run["id"]
             # The user's turn is in the transcript as soon as the run is accepted.
             MESSAGES.setdefault(sid, []).append(("user", msg))
             sess.update(message_count=sess["message_count"] + 1, last_active=time.time(), title=sess["title"] or describe(msg)[0][:40] or "Attachment")
-            threading.Thread(target=run_worker, args=(self, run, profile, sid, sess, msg), daemon=True).start()
+            if CFG["lose_run"]: del RUNS[run["id"]]
+            else: threading.Thread(target=run_worker, args=(self, run, profile, sid, sess, msg), daemon=True).start()
             return self.send_json({"run_id": run["id"], "status": "queued", "replayed": False}, 202)
-        m = re.match(r"^/v1/runs/(run_[0-9a-f]+)(/events)?$", path)
+        m = re.match(r"^/v1/runs/(run_[0-9a-f]+)(/[a-z-]+)?$", path)
         if m and not ARGS.no_runs:
             run = RUNS.get(m.group(1))
             if not run:
                 return self.err(404, "Run not found", "run_not_found")
-            if not m.group(2):
+            action = m.group(2)
+            if not action:
+                if CFG["run_status_error"]: return self.err(CFG["run_status_error"], "status unavailable")
                 return self.send_json({"object": "hermes.run", "run_id": run["id"], "status": run["status"],
-                                       "session_id": run["session_id"], "output": run["output"]})
+                                       "session_id": run["session_id"], "output": run["output"], "admission_id": "adm_" + run["id"],
+                                       "execution_generation": run["generation"], "pending_controls": run["controls"]})
+            if action == "/stop":
+                LOG["stops"].append(run["id"]); run["stop"] = True
+                return self.send_json({"run_id": run["id"], "status": "stopping"})
+            if action in ("/approval", "/clarify"):
+                field = "choice" if action == "/approval" else "answer"
+                if set(body) != {"request_id", "execution_generation", field} or type(body["execution_generation"]) is not int:
+                    return self.err(400, "invalid_params", "invalid_params")
+                if not any(c["prompt_id"] == body["request_id"] for c in run["controls"]):
+                    return self.err(409, "approval_not_pending", "approval_not_pending")
+                LOG["approvals" if action == "/approval" else "answers"].append(body[field])
+                run["controls"] = []
+                return self.send_json({"run_id": run["id"], "status": "resolved", "prompt_id": body["request_id"]})
+            if action == "/steer":
+                if run["status"] != "running": return self.err(409, "Run is not currently accepting steer input", "run_not_accepting_steer")
+                LOG["steers"].append(body.get("input"))
+                return self.send_json({"object": "hermes.run.steer", "run_id": run["id"], "accepted": True})
+            if action == "/resolve-unknown":
+                if set(body) != {"admission_id", "execution_generation"} or body["admission_id"] != "adm_" + run["id"]:
+                    return self.err(400, "invalid_params", "invalid_params")
+                LOG["resolved"].append(run["id"]); run["status"] = "cancelled"
+                return self.send_json({"run_id": run["id"], "status": "resolved"})
+            if action != "/events": return self.err(404, "Not Found")
             last = int(self.query().get("last_seq", -1))
             self.sse_start()
             self.wfile.write(b": open\n\n"); self.wfile.flush()
+            if CFG["truncate_replay"]:
+                CFG["truncate_replay"] = False
+                last = max([e["seq"] for e in run["events"]] + [last])
+                self.sse(None, {"event": "replay.truncated", "run_id": run["id"], "oldest_retained_seq": last + 1})
             try:
                 while True:
                     with RUNS_LOCK:
                         pending = [e for e in run["events"] if e["seq"] > last]
                         if not pending:
-                            if run["status"] not in ("queued", "running"): break
-                            RUNS_LOCK.wait(timeout=10)
+                            if run["status"] not in ("queued", "running", "waiting_for_approval"): break
+                            RUNS_LOCK.wait(timeout=0.5)
                             continue
                     for e in pending:
                         self.wfile.write(("id: %d\ndata: %s\n\n" % (e["seq"], json.dumps(e))).encode()); self.wfile.flush()
@@ -282,6 +402,31 @@ class H(BaseHTTPRequestHandler):
             return
         if ARGS.legacy:
             return self.err(404, "Not Found")
+        if path == "/api/model/options":
+            return self.send_json({"model": "hermes-4", "provider": "nous", "providers": [
+                {"slug": "nous", "name": "Nous Portal", "models": ["hermes-4", "hermes-4-mini"]},
+                {"slug": "openrouter", "name": "OpenRouter", "models": ["qwen/qwen3-coder"]},
+                {"slug": "empty", "name": "Not set up", "models": []}]})
+        if path == "/v1/skills":
+            return self.send_json({"object": "list", "data": [
+                {"name": "calendar", "description": "Read and change calendar events", "category": "productivity"},
+                {"name": "email", "description": "Search, read and send email", "category": "productivity"},
+                {"name": "surf-report", "description": "Waves, wind and tides", "category": "outdoors"}]})
+        if path == "/v1/toolsets":
+            return self.send_json({"object": "list", "platform": "api_server", "data": [
+                {"name": "terminal", "label": "Terminal", "description": "Run commands", "enabled": True, "configured": True, "tools": ["terminal", "process"]},
+                {"name": "web", "label": "Web", "description": "Search and fetch pages", "enabled": True, "configured": True, "tools": ["web_search", "web_fetch"]},
+                {"name": "image_gen", "label": "Image generation", "description": "Make pictures", "enabled": False, "configured": False, "tools": ["image_generate"]}]})
+        if path == "/api/jobs" and self.command == "POST":
+            if not body.get("name") or not body.get("schedule"):
+                return self.send_json({"error": "Name is required" if not body.get("name") else "Schedule is required"}, 400)
+            if body["schedule"] == "whenever":
+                return self.send_json({"error": "Invalid schedule: 'whenever'"}, 400)
+            job = JOB(uuid.uuid4().hex[:12], body["name"], body["schedule"], 24, runs=0)
+            job.update(prompt=body.get("prompt", ""), deliver=body.get("deliver", "local"), last_run_at=None, last_status=None)
+            LOG["jobs"].append(body)
+            JOBS[profile].append(job)
+            return self.send_json({"job": job})
         if path == "/api/jobs":
             return self.send_json({"jobs": JOBS.get(profile, [])})
         m = re.match(r"^/api/jobs/([^/]+)/(run|pause|resume)$", path)
@@ -292,9 +437,23 @@ class H(BaseHTTPRequestHandler):
             if m.group(2) == "resume": job.update(enabled=True, state="scheduled")
             if m.group(2) == "run": job["last_run_at"] = time.time()
             return self.send_json({"job": job})
+        m = re.match(r"^/api/jobs/([^/]+)$", path)
+        if m and self.command in ("PATCH", "DELETE"):
+            job = next((j for j in JOBS.get(profile, []) if j["id"] == m.group(1)), None)
+            if not job: return self.send_json({"error": "Job not found"}, 404)
+            if self.command == "DELETE":
+                JOBS[profile].remove(job)
+                return self.send_json({"ok": True})
+            LOG["jobs"].append(body)
+            job.update({k: v for k, v in body.items() if k in ("name", "prompt", "deliver", "enabled")})
+            if "schedule" in body: job.update(schedule={"kind": "cron", "display": body["schedule"]}, schedule_display=body["schedule"])
+            return self.send_json({"job": job})
         if path == "/api/sessions" and self.command == "GET":
             q = self.query()
+            if CFG["fail_source"] and q.get("source") == CFG["fail_source"]:
+                return self.err(500, "The mock server can't list %s" % q["source"])
             rows = sorted(SESSIONS[profile], key=lambda s: -s["last_active"])
+            if CFG["fail_source"]: rows = [r for r in rows if r["source"] != CFG["fail_source"]]
             if q.get("include_children") != "true":
                 rows = [r for r in rows if not r["parent_session_id"]]
             if q.get("source"):
@@ -302,7 +461,8 @@ class H(BaseHTTPRequestHandler):
             if q.get("title"):
                 rows = [r for r in rows if q["title"].lower() in (r["title"] or "").lower()]
             limit, offset = int(q.get("limit", 50)), int(q.get("offset", 0))
-            page = rows[offset:offset + limit]
+            page = [dict(r) for r in rows[offset:offset + limit]]   # as they are now, however slow the answer
+            time.sleep(CFG["slow_sessions"])
             return self.send_json({"object": "list", "data": page, "limit": limit, "offset": offset, "has_more": offset + limit < len(rows)})
         if path == "/api/sessions" and self.command == "POST":
             s = S("api_%d_%s" % (time.time(), uuid.uuid4().hex[:8]), "api_server", body.get("title"), 0, 0, "")
@@ -315,6 +475,7 @@ class H(BaseHTTPRequestHandler):
             if not sess:
                 return self.err(404, "Session not found", "session_not_found")
             if tail == "/messages":
+                time.sleep(CFG["slow_messages"])
                 q = self.query()
                 msgs = MESSAGES.get(sid) or [("user", "(earlier message)"), ("assistant", sess["preview"] or "")]
                 data = []
@@ -333,20 +494,34 @@ class H(BaseHTTPRequestHandler):
                 else:
                     data = data[offset:offset + limit]
                 return self.send_json({"object": "list", "data": data})
+            if tail == "/model" and self.command == "POST":
+                LOG["model"].append(body)
+                sess["model"] = body.get("model")
+                return self.send_json({"object": "hermes.session.model_lock", "session_id": sid})
+            if tail in ("/chat", "/chat/stream") and self.foreign(sess) and not (CFG["late_refusal"] and tail == "/chat/stream"):
+                return self.err(409, "permission_denied", "permission_denied")
             if tail == "/chat/stream":
                 return self.stream_session(sid, sess, body)
             if tail == "/chat":
+                time.sleep(CFG["slow_chat"])
                 reply = self.reply_for(body.get("message", ""))
                 self.remember(sid, sess, body.get("message", ""), reply)
                 return self.send_json({"reply": reply, "status": "completed"})
             if self.command == "PATCH":
-                sess["title"] = body.get("title", sess["title"])
+                if body.get("title") and any(s is not sess and s["title"] == body["title"] for s in SESSIONS[profile]):
+                    return self.err(400, "Title '%s' is already in use" % body["title"], "invalid_title")
+                for key in ("title", "pinned", "archived", "hidden"):
+                    if key in body: sess[key] = body[key]
                 return self.send_json({"session": sess})
             if self.command == "DELETE":
                 SESSIONS[profile].remove(sess)
                 return self.send_json({"deleted": True})
             return self.send_json({"session": sess})
         return self.err(404, "Not Found")
+
+    def foreign(self, sess):
+        """Hermes only lets API keys write to chats the API (or a bot room) started."""
+        return CFG["enforce_origin"] and sess["source"] not in ("api_server", "bot_room")
 
     def query(self):
         from urllib.parse import urlparse, parse_qs
@@ -396,9 +571,16 @@ class H(BaseHTTPRequestHandler):
         self.sse_start()
         run = "run_" + uuid.uuid4().hex
         self.sse("run.started", {"run_id": run, "session_id": sid})
+        if self.foreign(sess):
+            self.sse("error", {"message": "permission_denied"}); self.sse("done", {})
+            self.close_connection = True
+            return
         self.sse("tool.started", {"tool_name": "web_search", "preview": "searching…"}); time.sleep(0.3)
         self.sse("tool.completed", {"tool_name": "web_search"})
-        for word in re.findall(r"\S+\s*", reply):
+        for i, word in enumerate(re.findall(r"\S+\s*", reply)):
+            if CFG["drop_stream"] and i >= CFG["drop_stream"]:
+                self.close_connection = True   # and the turn is gone: nothing reaches the transcript
+                return
             self.sse("assistant.delta", {"delta": word}); time.sleep(0.02)
         self.sse("assistant.completed", {"content": final})
         self.sse("run.completed", {"run_id": run})
@@ -462,12 +644,19 @@ def make_media(d):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=18642)
+    ap.add_argument("--no-media", action="store_true")
+    ap.add_argument("--with-parent", action="store_true", help="exit when stdin closes")
     ap.add_argument("--legacy", action="store_true")
     ap.add_argument("--no-stream", action="store_true")
     ap.add_argument("--no-runs", action="store_true", help="hide /v1/runs (servers older than 0.23)")
     ap.add_argument("--bot-seconds", type=float, default=6, help="how long `hermes profile create` takes")
     ap.add_argument("--media-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "mock-media"))
     ARGS = ap.parse_args()
-    make_media(ARGS.media_dir)
+    if not ARGS.no_media: make_media(ARGS.media_dir)
+    server = ThreadingHTTPServer(("127.0.0.1", ARGS.port), H)
+    ARGS.port = server.server_address[1]
     print("mock hermes on :%d legacy=%s" % (ARGS.port, ARGS.legacy), flush=True)
-    ThreadingHTTPServer(("127.0.0.1", ARGS.port), H).serve_forever()
+    if ARGS.with_parent:
+        # Tests start one server each: don't outlive them if they crash.
+        threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
+    server.serve_forever()

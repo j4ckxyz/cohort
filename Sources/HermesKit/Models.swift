@@ -142,10 +142,19 @@ public struct HermesSession: Codable, Sendable, Hashable, Identifiable {
     public var hidden: Bool?
     /// 0.23+: delegate/tool child sessions.
     public var is_internal_child: Bool?
+    public var input_tokens: Int?
+    public var output_tokens: Int?
+    public var cache_read_tokens: Int?
+    public var cache_write_tokens: Int?
+    public var reasoning_tokens: Int?
+    public var estimated_cost_usd: Double?
+    public var actual_cost_usd: Double?
 
     enum CodingKeys: String, CodingKey {
         case id, source, title, model, started_at, ended_at, last_active, end_reason, message_count,
-             tool_call_count, parent_session_id, preview, pinned, archived, hidden, is_internal_child
+             tool_call_count, parent_session_id, preview, pinned, archived, hidden, is_internal_child,
+             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+             estimated_cost_usd, actual_cost_usd
     }
 
     public init(id: String, source: String? = nil, title: String? = nil, model: String? = nil,
@@ -182,6 +191,19 @@ public struct HermesSession: Codable, Sendable, Hashable, Identifiable {
         archived = Self.flag(c, .archived)
         hidden = Self.flag(c, .hidden)
         is_internal_child = Self.flag(c, .is_internal_child)
+        input_tokens = try? c.decodeIfPresent(Int.self, forKey: .input_tokens)
+        output_tokens = try? c.decodeIfPresent(Int.self, forKey: .output_tokens)
+        cache_read_tokens = try? c.decodeIfPresent(Int.self, forKey: .cache_read_tokens)
+        cache_write_tokens = try? c.decodeIfPresent(Int.self, forKey: .cache_write_tokens)
+        reasoning_tokens = try? c.decodeIfPresent(Int.self, forKey: .reasoning_tokens)
+        estimated_cost_usd = try? c.decodeIfPresent(Double.self, forKey: .estimated_cost_usd)
+        actual_cost_usd = try? c.decodeIfPresent(Double.self, forKey: .actual_cost_usd)
+    }
+
+    /// What the provider billed, or Hermes' estimate when it isn't known.
+    public var cost: (usd: Double, isEstimate: Bool)? {
+        if let actual_cost_usd, actual_cost_usd > 0 { return (actual_cost_usd, false) }
+        return estimated_cost_usd.map { ($0, true) }
     }
 
     /// SQLite-backed builds sometimes send 0/1 instead of booleans.
@@ -310,6 +332,8 @@ public struct HermesJob: Decodable, Sendable, Hashable, Identifiable {
     public var enabled: Bool?
     public var state: String?
     public var scheduleDisplay: String?
+    /// The schedule as Hermes parses it ("0 8 * * *"), for editing.
+    public var scheduleExpression: String?
     public var next_run_at: FlexibleDate?
     public var last_run_at: FlexibleDate?
     public var last_status: String?
@@ -353,6 +377,9 @@ public struct HermesJob: Decodable, Sendable, Hashable, Identifiable {
         }
         if case .object(let o)? = try? c.decodeIfPresent(JSONValue.self, forKey: .latest_execution) {
             lastDeliveryOutcome = o["delivery_outcome"]?.stringValue
+        }
+        if case .object(let o)? = try? c.decodeIfPresent(JSONValue.self, forKey: .schedule) {
+            scheduleExpression = o["expr"]?.stringValue ?? o["run_at"]?.stringValue
         }
         // "schedule" is a dict on current builds ({kind, expr, display}) and a string on old ones.
         if let s = try? c.decodeIfPresent(String.self, forKey: .schedule_display) {
@@ -424,7 +451,9 @@ public struct MessageWrapper: Equatable, Sendable {
         let cronPrefix = "[Cron delivery: "
         if text.hasPrefix(cronPrefix) {
             let afterPrefix = text.index(text.startIndex, offsetBy: cronPrefix.count)
-            guard let close = text.range(of: "]\n") ?? text.range(of: "]", options: .backwards) else {
+            // Stored messages put the text on its own line. A sidebar preview is flattened to one line,
+            // where the last "]" may belong to the text, so take the first one followed by a space.
+            guard let close = text.range(of: "]\n") ?? text.range(of: "] ") ?? text.range(of: "]", options: .backwards) else {
                 // A truncated preview ("[Cron delivery: Daily Surf…") — the name is all there is.
                 return .init(kind: .cronDelivery(job: String(text[afterPrefix...]).trimmingCharacters(in: CharacterSet(charactersIn: "… ."))), body: "")
             }

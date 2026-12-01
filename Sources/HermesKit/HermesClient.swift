@@ -26,7 +26,7 @@ public struct HermesEndpoint: Sendable, Hashable, Codable {
         var path = comps.path
         var detectedProfile = profile
         // Strip a pasted /p/<profile> suffix and an OpenAI-style /v1 suffix.
-        if let range = path.range(of: #"/p/([A-Za-z0-9_-]+)/?"#, options: .regularExpression) {
+        if let range = path.range(of: #"/p/([A-Za-z0-9_-]+)(?=/|$)"#, options: .regularExpression) {
             let segment = path[range].split(separator: "/")
             if segment.count >= 2, detectedProfile?.isEmpty ?? true { detectedProfile = String(segment[1]) }
             path.removeSubrange(range)
@@ -40,6 +40,11 @@ public struct HermesEndpoint: Sendable, Hashable, Codable {
         return HermesEndpoint(baseURL: url, profile: detectedProfile)
     }
 
+    /// One path segment, percent-encoded (including "/" and "%").
+    static func encodeSegment(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%;"))) ?? ""
+    }
+
     public var displayHost: String {
         var h = baseURL.host() ?? baseURL.absoluteString
         if let port = baseURL.port { h += ":\(port)" }
@@ -48,8 +53,9 @@ public struct HermesEndpoint: Sendable, Hashable, Codable {
 
     func url(_ path: String, query: [URLQueryItem] = [], prefixed: Bool = true) -> URL {
         var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
-        let prefix = (prefixed ? profile.map { "/p/\($0)" } : nil) ?? ""
-        comps.path = comps.path + prefix + path
+        let prefix = (prefixed ? profile.map { "/p/" + Self.encodeSegment($0) } : nil) ?? ""
+        // `path` is already percent-encoded (ids go through `encodeSegment`), so don't encode it again.
+        comps.percentEncodedPath = comps.percentEncodedPath + prefix + path
         if !query.isEmpty { comps.queryItems = query }
         return comps.url!
     }
@@ -80,6 +86,22 @@ public struct ServerInfo: Sendable, Hashable {
         tier == .full && features["run_submission"] == true && features["run_events_sse"] == true
     }
 
+    /// Hermes builds with a session authority only accept API messages into chats the API owns;
+    /// every other chat answers 409 `permission_denied`. They are the builds that advertise
+    /// `run_unknown_resolution` (checked in 0.22.0, which has neither, and 0.22.7 to 0.23.5, which
+    /// have both). Older builds accept replies anywhere, so absence means "writable".
+    public var enforcesChatOrigin: Bool { features["run_unknown_resolution"] == true }
+    public var canSteer: Bool { supportsRuns && features["run_steer"] == true }
+    public var canResolveUnknownRuns: Bool { features["run_unknown_resolution"] == true }
+    public var canPickModel: Bool { features["model_options"] == true }
+    public var canListSkills: Bool { features["skills_api"] == true }
+
+    /// Whether Cohort may send messages to `session`.
+    public func accepts(messagesTo session: HermesSession?) -> Bool {
+        guard enforcesChatOrigin, let source = session?.source?.lowercased(), !source.isEmpty else { return true }
+        return source == "api_server" || source == "bot_room"
+    }
+
     /// Human-readable caveat to show in the UI when running in a reduced mode.
     public var limitationNote: String? {
         switch tier {
@@ -98,7 +120,16 @@ public enum ChatStreamEvent: Sendable, Equatable {
     case reasoning(String)
     case toolStarted(name: String, preview: String?)
     case toolFinished(name: String, failed: Bool)
-    case approvalRequested(String)
+    /// The agent is waiting for you: to approve a command or answer a question.
+    case prompt(RunPrompt)
+    /// A prompt was answered (here or elsewhere) or expired.
+    case promptSettled(id: String?)
+    /// Some of a run's events are gone from the server's buffer, so the text streamed so far has a hole.
+    case truncated
+    /// Hermes is restarting; the turn is saved and runs when it's back.
+    case queued(String)
+    /// Steer text that never reached the agent, handed back when the run ended.
+    case undeliveredSteer(String)
     /// The finished reply as the server resolved it: image `MEDIA:` tags become `data:` images.
     case final(String)
     /// Position in a run's event stream (resume after it with `last_seq`).
@@ -107,6 +138,9 @@ public enum ChatStreamEvent: Sendable, Equatable {
 }
 
 public final class HermesClient: Sendable {
+    /// Longest a single agent turn may take.
+    static let turnTimeout: TimeInterval = 60 * 30
+
     public let endpoint: HermesEndpoint
     private let apiKey: String
     private let session: URLSession
@@ -119,7 +153,7 @@ public final class HermesClient: Sendable {
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 30
-            config.timeoutIntervalForResource = 60 * 30  // long agent turns
+            config.timeoutIntervalForResource = Self.turnTimeout  // long agent turns
             config.httpAdditionalHeaders = ["User-Agent": "Cohort/1.0 (macOS)", "Accept": "application/json"]
             self.session = URLSession(configuration: config)
         }
@@ -220,7 +254,7 @@ public final class HermesClient: Sendable {
     /// (recent activity + discovers unknown sources), then query each conversational source with the
     /// `source=` filter in parallel. Returns the merged sessions and the sources that had any.
     public func listConversations(probing sources: Set<String>, perSource: Int = 1000) async throws
-        -> (sessions: [HermesSession], activeSources: Set<String>) {
+        -> (sessions: [HermesSession], activeSources: Set<String>, failedSources: Set<String>) {
         let recent = try await listSessions(limit: 200).data
         let discovered = Set(recent.compactMap { $0.source?.lowercased() })
             .filter { !SessionClassifier.automatedSources.contains($0) }
@@ -228,27 +262,35 @@ public final class HermesClient: Sendable {
         var byID: [String: HermesSession] = [:]
         for s in recent { byID[s.id] = s }
         var active = discovered
-        try await withThrowingTaskGroup(of: (String, [HermesSession]).self) { group in
+        var failed: Set<String> = []
+        try await withThrowingTaskGroup(of: (String, [HermesSession]?).self) { group in
             for source in toQuery {
                 group.addTask {
                     // Page through the whole platform (busy Discord DMs easily pass one page).
                     var rows: [HermesSession] = []
-                    while rows.count < perSource {
-                        let page = try await self.listSessions(limit: 200, offset: rows.count, source: source)
-                        rows += page.data
-                        if page.has_more != true || page.data.count < 200 { break }
+                    do {
+                        while rows.count < perSource {
+                            let page = try await self.listSessions(limit: 200, offset: rows.count, source: source)
+                            rows += page.data
+                            if page.has_more != true || page.data.count < 200 { break }
+                        }
+                        return (source, rows)
+                    } catch HermesError.cancelled {
+                        throw HermesError.cancelled
+                    } catch {
+                        return (source, nil)   // one platform's query failing shouldn't hide the others
                     }
-                    return (source, rows)
                 }
             }
             for try await (source, sessions) in group {
+                guard let sessions else { failed.insert(source); continue }
                 // Old builds ignore `source=`; keep only rows that really match.
                 let matching = sessions.filter { ($0.source ?? "").lowercased() == source }
                 if !matching.isEmpty { active.insert(source) }
                 for s in matching { byID[s.id] = s }
             }
         }
-        return (Array(byID.values), active)
+        return (Array(byID.values), active, failed)
     }
 
     /// One page of a transcript, newest page first (`offset` counts back from the latest message),
@@ -312,6 +354,16 @@ public final class HermesClient: Sendable {
         _ = try await send("PATCH", "/api/sessions/\(escape(id))", body: ["title": title])
     }
 
+    public func setPinned(_ id: String, _ pinned: Bool) async throws {
+        try await send("PATCH", "/api/sessions/\(escape(id))", body: ["pinned": pinned])
+    }
+
+    /// Use `choice` for this chat from now on. Streamed chats read it on the server; runs need it
+    /// passed along too (see `submitRun`).
+    public func setModel(_ choice: ModelChoice, sessionID: String) async throws {
+        try await send("POST", "/api/sessions/\(escape(sessionID))/model", body: choice.body)
+    }
+
     /// Soft-hide a chat (messages kept, still resumable). PATCH accepts exactly
     /// title / end_reason / pinned / archived / hidden / unread.
     public func setArchived(_ id: String, _ archived: Bool) async throws {
@@ -327,6 +379,29 @@ public final class HermesClient: Sendable {
     public func listJobs() async throws -> [HermesJob] {
         try await get("/api/jobs", query: [.init(name: "include_disabled", value: "true")], as: HermesJobList.self).jobs
     }
+
+    /// `schedule` is anything Hermes understands: "every 2h", "0 8 * * 1-5", "2026-12-24 09:00".
+    public func createJob(name: String, schedule: String, prompt: String, deliver: String) async throws {
+        try await send("POST", "/api/jobs", body: ["name": name, "schedule": schedule, "prompt": prompt, "deliver": deliver])
+    }
+
+    /// Change only the given fields (name, schedule, prompt, deliver).
+    public func updateJob(_ id: String, _ changes: [String: String]) async throws {
+        try await send("PATCH", "/api/jobs/\(escape(id))", body: changes)
+    }
+
+    public func deleteJob(_ id: String) async throws {
+        try await send("DELETE", "/api/jobs/\(escape(id))", body: nil as [String: String]?)
+    }
+
+    // MARK: Models, skills and tools
+
+    public func modelOptions() async throws -> ModelOptions {
+        try await get("/api/model/options", query: [.init(name: "include_unconfigured", value: "false")], as: ModelOptions.self)
+    }
+
+    public func skills() async throws -> [HermesSkill] { try await get("/v1/skills", as: HermesSkillList.self).data }
+    public func toolsets() async throws -> [HermesToolset] { try await get("/v1/toolsets", as: HermesToolsetList.self).data }
 
     // MARK: Chat
 
@@ -347,7 +422,10 @@ public final class HermesClient: Sendable {
                 let task = Task {
                     do {
                         continuation.yield(.started(runID: nil))
-                        let data = try await self.send("POST", "/api/sessions/\(self.escape(sessionID))/chat", body: ["message": message])
+                        // The answer only comes back when the whole turn is done.
+                        var r = try self.request("POST", "/api/sessions/\(self.escape(sessionID))/chat", body: ["message": message])
+                        r.timeoutInterval = Self.turnTimeout
+                        let data = try await self.execute(r)
                         if let text = Self.extractReplyText(data) { continuation.yield(.delta(text)) }
                         continuation.yield(.completed)
                         continuation.finish()
@@ -374,17 +452,78 @@ public final class HermesClient: Sendable {
         public var session_id: String?
         public var output: String?
         public var error: String?
+        /// Which accepted message this run belongs to, for `resolveUnknownRun` and prompts.
+        public var admission_id: String?
+        public var execution_generation: Int?
+        public var pending_controls: [RunPrompt]?
+        public var pending_steer: String?
 
-        /// Still working (or waiting on you) on the server.
-        public var isActive: Bool { ["queued", "running", "waiting_for_approval", "waiting_for_clarify", "stopping"].contains(status) }
+        enum CodingKeys: String, CodingKey {
+            case run_id, status, session_id, output, error, admission_id, execution_generation, pending_controls, pending_steer
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            status = try c.decode(String.self, forKey: .status)
+            run_id = try? c.decodeIfPresent(String.self, forKey: .run_id)
+            session_id = try? c.decodeIfPresent(String.self, forKey: .session_id)
+            output = try? c.decodeIfPresent(String.self, forKey: .output)
+            error = try? c.decodeIfPresent(String.self, forKey: .error)
+            admission_id = try? c.decodeIfPresent(String.self, forKey: .admission_id)
+            execution_generation = try? c.decodeIfPresent(Int.self, forKey: .execution_generation)
+            pending_controls = (try? c.decodeIfPresent([JSONValue].self, forKey: .pending_controls))?.compactMap(RunPrompt.init)
+            pending_steer = try? c.decodeIfPresent(String.self, forKey: .pending_steer)
+        }
+
+        /// Still working (or waiting on you) on the server. A pending question shows as `running`
+        /// with an entry in `pending_controls`.
+        public var isActive: Bool { ["queued", "running", "waiting_for_approval", "stopping"].contains(status) }
+        /// Hermes restarted mid-turn and can't tell whether it finished. It holds later messages in
+        /// this chat until someone acknowledges that (`resolveUnknownRun`).
+        public var isUnknown: Bool { status == "unknown" }
     }
 
     /// Start a turn as a server-side run and return its id immediately. The idempotency key makes
     /// a retried submit (after a dropped connection) land on the same run.
-    public func submitRun(sessionID: String, message: String, idempotencyKey: String) async throws -> RunStatus {
-        var r = try request("POST", "/v1/runs", body: ["input": message, "session_id": sessionID])
+    ///
+    /// Runs don't read the chat's saved model (`setModel`), so a chosen model goes with each one.
+    public func submitRun(sessionID: String, message: String, idempotencyKey: String, model: ModelChoice? = nil) async throws -> RunStatus {
+        var body: [String: JSONValue] = ["input": .string(message), "session_id": .string(sessionID)]
+        if let model { body.merge(model.body) { a, _ in a } }
+        var r = try request("POST", "/v1/runs", body: body)
         r.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
         return try decode(RunStatus.self, try await execute(r))
+    }
+
+    /// Answer an approval. With a session authority the body must be exactly these three fields;
+    /// older servers take the choice (and the request id, when the prompt had one).
+    public func respond(toApproval prompt: RunPrompt, runID: String, choice: String) async throws {
+        var body: [String: JSONValue] = ["choice": .string(choice)]
+        if let id = prompt.requestID { body["request_id"] = .string(id) }
+        if let g = prompt.generation { body["execution_generation"] = .number(Double(g)) }
+        try await send("POST", "/v1/runs/\(escape(runID))/approval", body: body)
+    }
+
+    /// Answer a question. An empty answer skips it.
+    public func respond(toQuestion prompt: RunPrompt, runID: String, answer: String) async throws {
+        var body: [String: JSONValue] = ["answer": .string(answer)]
+        if let id = prompt.requestID { body["request_id"] = .string(id) }
+        if let g = prompt.generation { body["execution_generation"] = .number(Double(g)) }
+        try await send("POST", "/v1/runs/\(escape(runID))/clarify", body: body)
+    }
+
+    /// Add guidance to a run that's working. 409 unless it's `running`.
+    public func steer(_ runID: String, text: String) async throws {
+        try await send("POST", "/v1/runs/\(escape(runID))/steer", body: ["input": text])
+    }
+
+    /// Acknowledge a run whose outcome Hermes lost, so it stops holding later messages in the chat.
+    public func resolveUnknownRun(_ status: RunStatus, runID: String) async throws {
+        guard let admission = status.admission_id, let generation = status.execution_generation else {
+            throw HermesError.decoding("The run’s status has no admission id.")
+        }
+        try await send("POST", "/v1/runs/\(escape(runID))/resolve-unknown",
+                       body: ["admission_id": JSONValue.string(admission), "execution_generation": .number(Double(generation))])
     }
 
     public func runStatus(_ runID: String) async throws -> RunStatus {
@@ -395,7 +534,7 @@ public final class HermesClient: Sendable {
     public func runEvents(_ runID: String, after lastSeq: Int = -1) -> AsyncThrowingStream<ChatStreamEvent, Error> {
         sseStream(method: "GET", path: "/v1/runs/\(escape(runID))/events",
                   query: lastSeq >= 0 ? [URLQueryItem(name: "last_seq", value: String(lastSeq))] : [],
-                  body: nil as [String: String]?, headers: [:], synthesizeCompletion: false, parse: Self.parseRunEvent)
+                  body: nil as [String: String]?, headers: [:], mayEndEarly: true, parse: Self.parseRunEvent)
     }
 
     static func parseRunEvent(_ e: SSEEvent) throws -> [ChatStreamEvent] {
@@ -413,16 +552,27 @@ public final class HermesClient: Sendable {
             out.append(.toolStarted(name: obj["tool"] as? String ?? "tool", preview: obj["preview"] as? String))
         case "tool.completed":
             out.append(.toolFinished(name: obj["tool"] as? String ?? "tool", failed: obj["error"] as? Bool ?? false))
-        case "approval.request":
-            out.append(.approvalRequested(obj["description"] as? String ?? obj["command"] as? String ?? "The agent is waiting for approval."))
+        case "message.interim":
+            if obj["already_streamed"] as? Bool != true, let t = obj["text"] as? String { out.append(.commentary(t)) }
+        case "approval.request", "clarify.request":
+            if let prompt = RunPrompt(event: name, obj) { out.append(.prompt(prompt)) }
+        case "approval.settled", "clarify.settled", "approval.responded":
+            out.append(.promptSettled(id: obj["prompt_id"] as? String ?? obj["request_id"] as? String))
+        case "replay.truncated":
+            return [.truncated]
+        case "run.queued":
+            out.append(.queued(obj["message"] as? String ?? ""))
         case "run.completed":
+            if let steer = obj["pending_steer"] as? String, !steer.isEmpty { out.append(.undeliveredSteer(steer)) }
             if let seq { out.append(.checkpoint(seq)) }
             if let output = obj["output"] as? String { out.append(.final(output)) }
             out.append(.completed)
             return out
         case "run.failed":
             throw HermesError.runFailed((obj["error"] as? String) ?? "The run failed on the server.")
-        case "run.cancelled", "run.interrupted", "run.stopped":
+        case "run.interrupted":
+            throw HermesError.interrupted(obj["error"] as? String)
+        case "run.cancelled", "run.stopped":
             throw HermesError.runFailed(obj["error"] as? String ?? "The run was stopped on the server.")
         default:
             break
@@ -455,17 +605,24 @@ public final class HermesClient: Sendable {
             return [.toolStarted(name: obj["tool_name"] as? String ?? "tool", preview: obj["preview"] as? String)]
         case "tool.completed", "tool.failed":
             return [.toolFinished(name: obj["tool_name"] as? String ?? "tool", failed: name == "tool.failed")]
-        case "approval.requested", "run.approval_requested":
-            return [.approvalRequested(obj["description"] as? String ?? obj["command"] as? String ?? "The agent is waiting for approval.")]
+        case "approval.request", "approval.requested", "run.approval_requested":
+            return RunPrompt(event: "approval.request", obj).map { [.prompt($0)] } ?? []
+        case "approval.responded":
+            return [.promptSettled(id: obj["request_id"] as? String)]
         case "assistant.completed":
             return (obj["content"] as? String).map { [.final($0)] } ?? []
         case "run.completed":
+            if let steer = obj["pending_steer"] as? String, !steer.isEmpty { return [.undeliveredSteer(steer), .completed] }
             return [.completed]
         case "run.failed", "error":
             let msg = (obj["error"] as? String) ?? ((obj["error"] as? [String: Any])?["message"] as? String) ?? (obj["message"] as? String) ?? ""
+            // A refusal that came after the stream had opened carries only its reason.
+            if msg == "permission_denied" { throw HermesError.readOnlyChat }
             throw HermesError.runFailed(msg)
-        case "run.cancelled", "run.interrupted":
-            throw HermesError.runFailed("The run was \(name == "run.cancelled" ? "cancelled" : "interrupted") on the server.")
+        case "run.interrupted":
+            throw HermesError.interrupted(obj["error"] as? String)
+        case "run.cancelled":
+            throw HermesError.runFailed("The run was cancelled on the server.")
         default: return []
         }
     }
@@ -484,6 +641,8 @@ public final class HermesClient: Sendable {
             if let r = delta["reasoning_content"] as? String ?? delta["reasoning"] as? String, !r.isEmpty { out.append(.reasoning(r)) }
             if let c = delta["content"] as? String, !c.isEmpty { out.append(.delta(c)) }
         }
+        // Some proxies drop the closing [DONE]; a finish reason says the reply is whole.
+        if let reason = choice["finish_reason"] as? String, !reason.isEmpty { out.append(.completed) }
         return out
     }
 
@@ -503,7 +662,7 @@ public final class HermesClient: Sendable {
 
     private func sseStream<Body: Encodable & Sendable>(
         method: String, path: String, query: [URLQueryItem] = [], body: Body?, headers: [String: String],
-        synthesizeCompletion: Bool = true,
+        mayEndEarly: Bool = false,
         parse: @escaping @Sendable (SSEEvent) throws -> [ChatStreamEvent]
     ) -> AsyncThrowingStream<ChatStreamEvent, Error> {
         AsyncThrowingStream { continuation in
@@ -511,7 +670,7 @@ public final class HermesClient: Sendable {
                 do {
                     var request = try self.request(method, path, query: query, body: body)
                     request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    request.timeoutInterval = 60 * 30
+                    request.timeoutInterval = Self.turnTimeout
                     for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
                     let (bytes, response) = try await self.perform { try await self.session.bytes(for: request, delegate: NoRedirects.shared) }
                     guard let http = response as? HTTPURLResponse else { throw HermesError.decoding("No HTTP response") }
@@ -522,19 +681,28 @@ public final class HermesClient: Sendable {
                     }
                     var parser = SSEParser()
                     var finished = false
-                    for try await line in bytes.rawLines() {
-                        if let event = parser.feed(line: line) {
-                            for e in try parse(event) {
-                                continuation.yield(e)
-                                if e == .completed { finished = true }
-                            }
+                    func handle(_ events: [ChatStreamEvent]) {
+                        for e in events {
+                            continuation.yield(e)
+                            // `assistant.completed` carries the whole reply: nothing is missing after it.
+                            switch e { case .completed, .final: finished = true; default: break }
                         }
                     }
-                    if let event = parser.flush() { for e in try parse(event) { continuation.yield(e) } }
+                    for try await line in bytes.rawLines() {
+                        if let event = parser.feed(line: line) {
+                            handle(try parse(event))
+                        }
+                    }
+                    if let event = parser.flush() { handle(try parse(event)) }
                     // A run's stream can close early (proxy timeout, server restart); its caller
-                    // checks the run's status rather than treating that as the end of the reply.
-                    if !finished && synthesizeCompletion { continuation.yield(.completed) }
+                    // checks the run's status. For anything else, a stream that just ends was cut off.
+                    try Task.checkCancellation()
+                    if !finished && !mayEndEarly { throw HermesError.interrupted(nil) }
                     continuation.finish()
+                } catch let e as URLError {
+                    continuation.finish(throwing: HermesError.from(e, host: self.endpoint.displayHost))
+                } catch is CancellationError {
+                    continuation.finish(throwing: HermesError.cancelled)
                 } catch {
                     continuation.finish(throwing: error)
                 }
@@ -543,9 +711,7 @@ public final class HermesClient: Sendable {
         }
     }
 
-    private func escape(_ id: String) -> String {
-        id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? id
-    }
+    private func escape(_ id: String) -> String { HermesEndpoint.encodeSegment(id) }
 
     private func request<Body: Encodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Body?, auth: Bool = true) throws -> URLRequest {
         var r = URLRequest(url: endpoint.url(path, query: query))
@@ -606,6 +772,8 @@ public final class HermesClient: Sendable {
         case 300..<400: return .notHermes(detail: "It redirected to \(http.value(forHTTPHeaderField: "Location") ?? "another address").")
         case 401: return .unauthorized(profileScoped: endpoint.profile != nil)
         case 403: return .forbidden(message)
+        case 409 where code == "permission_denied": return .readOnlyChat
+        case 404 where code == "run_not_found": return .runLost
         case 404 where code == "profile_unknown" || code == "profile_not_served":
             return .profileNotFound(endpoint.profile ?? "default")
         case _ where (status == 502 || status == 504) && (message.isEmpty || Self.looksLikeHTML(data)):

@@ -3,7 +3,7 @@
 #   Scripts/build-app.sh [debug|release]     → build/Cohort.app
 #
 # Environment:
-#   VERSION=0.2.0          stamp CFBundleShortVersionString (CFBundleVersion is derived: 0.2.0 → 2000)
+#   VERSION=0.2.0          stamp CFBundleShortVersionString (CFBundleVersion is derived: see build-number.sh)
 #   BUILD=1234             override CFBundleVersion
 #   UNIVERSAL=1            build for Apple silicon and Intel
 #   CODESIGN_IDENTITY=…    sign with this identity instead of ad-hoc
@@ -39,8 +39,7 @@ for bundle in "$BIN_DIR"/*.bundle(N); do cp -R "$bundle" "$APP/Contents/Resource
 
 # Version: from the release tag in CI, or VERSION=… locally.
 if [[ -n "${VERSION:-}" ]]; then
-  parts=(${(s:.:)${VERSION%%-*}})
-  BUILD=${BUILD:-$(( ${parts[1]:-0} * 1000000 + ${parts[2]:-0} * 1000 + ${parts[3]:-0} ))}
+  BUILD=${BUILD:-$(Scripts/build-number.sh "$VERSION")}
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $BUILD" "$APP/Contents/Info.plist"
 fi
 

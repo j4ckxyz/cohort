@@ -13,6 +13,18 @@ Details behind the features in the [README](../README.md): how Cohort talks to H
 Errors are specific: dashboard URL instead of API server, wrong key, wrong per-profile key, unknown profile,
 proxy 502 with nothing behind it, unreachable host, or an incompatible Hermes version.
 
+## Chats you can only read
+
+Current Hermes refuses API-key messages into a chat that started anywhere else (Discord, Telegram, the CLI,
+Desktop) with `409 permission_denied`, on `/v1/runs` and session chat alike. Cohort shows those chats with a
+short explanation and **New Chat with …** instead of a message field; what you had typed goes along.
+
+No capability says this directly. The builds that enforce it are the ones advertising
+`run_unknown_resolution` (checked in source: 0.22.0 has neither, 0.22.7 to 0.23.5 have both), so on those a
+chat is writable only if its `source` is `api_server` or `bot_room`. Older servers stay writable everywhere,
+and a 409 on any server makes the chat read-only. Forking isn't a way round it: `POST /api/sessions/{id}/fork`
+ends the original chat.
+
 ## Bots (profiles)
 
 Each Hermes profile is a separate agent, addressed as `/p/<name>/…` on the same API server. The REST API
@@ -49,11 +61,33 @@ chat's newest message is a tool call, a tool result or an unanswered message, th
 chips. *Settings ▸ General ▸ Keep replies going in the background* switches back to the session stream,
 which shows them inline but stops the reply if Cohort quits (Hermes interrupts on disconnect).
 
+### When sending goes wrong
+
+A message stays on screen until it's in the server's history. If it was refused or never arrived it's marked
+*Not delivered*, with **Retry** (sends that exact message), **Copy** and **Delete**. A stream that ends without
+saying the reply finished counts as interrupted: the partial text is kept, never shown as complete. A run the
+server no longer knows (404) ends instead of reconnecting forever.
+
+If Hermes itself loses track of a run, its status is `unknown` and it holds the chat's later turns. **Continue
+Chat** acknowledges that (`POST /v1/runs/{id}/resolve-unknown`).
+
+### Approvals, questions and steering
+
+While a run needs you, the chat shows a card: allow or deny a command, or answer a question. Approvals come
+from the event stream; questions only appear in the run status' `pending_controls`, so Cohort polls it every
+3 s during a run. Answers carry the prompt's id and generation where the server gives them, so a stale card
+can't approve something else. Typing during a run adds to it (`/steer`); if Hermes couldn't deliver that, the
+text returns to the message field.
+
+The model menu sets the model and reasoning effort for a chat (`/api/sessions/{id}/model`). Runs also carry it.
+
 ## Live updates
 
 The REST API has no push for API-key clients, so Cohort polls. While the app is frontmost it reads the
 newest 40 sessions every 4 s (20 s in the background) and does a full per-platform refresh every 60 s.
-Chats that changed get a blue unread dot. An open chat pulls in new messages, which animate in. Cron
+Chats that changed get a blue unread dot, a Dock badge and a notification (*Settings ▸ General* turns those
+two off; with Hide Personal Info on, notifications don't show the message). An open chat pulls in new
+messages, paging back until it meets ones it has, so a turn with many tool calls can't push yours out. Cron
 deliveries (`[Cron delivery: NAME]`) and replies to them appear as routine bubbles and quotes, not raw text.
 
 Chat lists page through every platform (`include_children=true`, so Discord chats that continued after a
@@ -70,7 +104,11 @@ load 200 at a time, with **Load Earlier** for longer chats.
   are stripped, so you see what you typed.
 - **Inline media.** Image links and `![…](…)` images show inline. Direct `.mp4/.mov` links play in AVKit's
   player. YouTube links get a card (title via oEmbed) that plays YouTube's privacy-enhanced embed when you
-  press play. *Settings ▸ General ▸ Links & Media* turns web media off.
+  press play. Nothing is fetched from the web until you click it, and link icons are off, because a
+  prompt-injected agent could leak data through a URL. *Settings ▸ General ▸ Links & Media* loads both
+  automatically.
+- **Text.** Code blocks are highlighted and tables laid out, scrolling sideways when they're wide. LaTeX and
+  Mermaid show as code.
 - **Agent attachments.** The agent attaches files as `MEDIA:/path` on the Hermes host, and uploads are
   saved as `[Image attached at: /path]`. The API server has no file endpoint, but in a *live* reply it
   swaps each readable image tag for a `data:` image in `assistant.completed`. Cohort pairs those with the
@@ -99,7 +137,7 @@ The API server has no upload endpoint, so what Cohort can send is limited to wha
 
 The inspector shows the next five routines. **Show All** opens a searchable grid; a routine shows its
 schedule (cron expressions in words), delivery target, last error, Run Now / Pause, and past runs as chat
-transcripts. Hermes 0.23.3's `title` filter is exact rather than substring, so runs are found by walking
+transcripts. Create, edit and delete go through `POST/PATCH/DELETE /api/jobs`. Hermes 0.23.3's `title` filter is exact rather than substring, so runs are found by walking
 the cron history and matching the `<job name> · <date>` titles. Quiet runs that had nothing to report aren't
 saved as sessions, so they have no transcript.
 

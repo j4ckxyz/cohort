@@ -70,11 +70,15 @@ public final class AppearanceSettings {
     public var background: ChatBackground { didSet { defaults.set(background.rawValue, forKey: "chatBackground") } }
     /// 0 = full-strength background, 1 = almost hidden behind the window colour.
     public var backgroundDim: Double { didSet { defaults.set(backgroundDim, forKey: "chatBackgroundDim") } }
+    /// Off by default, like web media: fetching anything a message names lets whoever wrote that
+    /// message (or tricked the agent into writing it) send data out in the address.
     public var showLinkIcons: Bool { didSet { defaults.set(showLinkIcons, forKey: "showLinkIcons") } }
     /// Show images, videos and YouTube links from the web inline (fetched from those sites).
     public var loadWebMedia: Bool { didSet { defaults.set(loadWebMedia, forKey: "loadWebMedia") } }
     /// Run replies as server-side runs, so they finish even if you switch chats or quit Cohort.
     public var backgroundReplies: Bool { didSet { defaults.set(backgroundReplies, forKey: "backgroundReplies") } }
+    /// Notifications and the Dock badge for messages in chats you aren't looking at.
+    public var notifications: Bool { didSet { defaults.set(notifications, forKey: "notifications") } }
     /// Mask names, contact details, addresses, hostnames and keys, for taking screenshots.
     public var hidePersonalInfo: Bool { didSet { defaults.set(hidePersonalInfo, forKey: "hidePersonalInfo") } }
     public private(set) var customImage: NSImage?
@@ -88,8 +92,9 @@ public final class AppearanceSettings {
         bubbleColor = BubbleColor(rawValue: defaults.string(forKey: "bubbleColor") ?? "") ?? .blue
         background = ChatBackground(rawValue: defaults.string(forKey: "chatBackground") ?? "") ?? .none
         backgroundDim = defaults.object(forKey: "chatBackgroundDim") as? Double ?? 0.35
-        showLinkIcons = defaults.object(forKey: "showLinkIcons") as? Bool ?? true
-        loadWebMedia = defaults.object(forKey: "loadWebMedia") as? Bool ?? true
+        showLinkIcons = defaults.object(forKey: "showLinkIcons") as? Bool ?? false
+        loadWebMedia = defaults.object(forKey: "loadWebMedia") as? Bool ?? false
+        notifications = defaults.object(forKey: "notifications") as? Bool ?? true
         hidePersonalInfo = defaults.bool(forKey: "hidePersonalInfo")
         backgroundReplies = defaults.object(forKey: "backgroundReplies") as? Bool ?? true
         if let url = customImageURL { customImage = NSImage(contentsOf: url) }

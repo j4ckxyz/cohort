@@ -148,14 +148,14 @@ struct GeneralSettingsPane: View {
                 Toggle(isOn: $appearance.showLinkIcons) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Show website icons next to links")
-                        Text("Icons are downloaded from each linked website, the same way a browser does.")
+                        Text("Icons are downloaded from each linked website, the same way a browser does. Off by default: a message could name an address chosen to tell that site something.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Toggle(isOn: $appearance.loadWebMedia) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Show images and videos from the web")
-                        Text("Image, video and YouTube links play inline. They’re loaded from those websites; YouTube uses its privacy-enhanced player, only after you press play.")
+                        Text("Off, each one waits for a click. On, they’re fetched from those websites as soon as a message shows, so a message your agent was tricked into writing could leak information through the address.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -165,6 +165,15 @@ struct GeneralSettingsPane: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Keep replies going in the background")
                         Text("Your agent finishes a reply on the server even if you switch chats, lose your connection or quit Cohort. Hermes doesn’t send pictures your agent attaches with these replies, so those show as files. Turn this off to see them inline, with replies stopping if Cohort quits.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section("Notifications") {
+                Toggle(isOn: Binding(get: { appearance.notifications }, set: { appearance.notifications = $0; model.updateBadge() })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Notify me about new messages")
+                        Text("For chats you aren’t looking at, and when an agent needs an answer. The Dock icon counts unread chats. While Hide Personal Info is on, notifications don’t show what was said.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }

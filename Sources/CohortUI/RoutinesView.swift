@@ -23,6 +23,7 @@ private struct RoutinesGrid: View {
     let agent: AgentState
     @State private var query = ""
     @State private var filter: Filter = .all
+    @State private var creating = false
 
     enum Filter: String, CaseIterable, Identifiable {
         case all, active, paused
@@ -75,6 +76,8 @@ private struct RoutinesGrid: View {
                     Spacer()
                     Text("\(shown.count) of \(agent.jobs.count)")
                         .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                    Button { creating = true } label: { Label("New Routine", systemImage: "plus") }
+                        .buttonStyle(.glass)
                 }
 
                 if agent.jobs.isEmpty {
@@ -99,6 +102,87 @@ private struct RoutinesGrid: View {
         .navigationTitle("Routines")
         .navigationSubtitle(agent.displayName)
         .task { await model.refreshJobs(agent) }
+        .sheet(isPresented: $creating) { RoutineEditor(agent: agent, job: nil) }
+    }
+}
+
+/// Create a routine, or change one.
+struct RoutineEditor: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let agent: AgentState
+    let job: HermesJob?
+    @State private var name = ""
+    @State private var schedule = ""
+    @State private var prompt = ""
+    @State private var deliver = "local"
+    @State private var saving = false
+    @State private var error: String?
+
+    static let maxPrompt = 5_000, maxName = 200
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("Name", text: $name)
+                TextField("Schedule", text: $schedule, prompt: Text("every 2h, 30m, or 0 9 * * 1-5"))
+            } footer: {
+                Text("“every 30m” repeats, “30m” runs once half an hour from now, and “0 9 * * *” (cron) runs daily at 9:00 server time.")
+                    .foregroundStyle(.secondary)
+            }
+            Section("Instructions") {
+                TextField("Instructions", text: $prompt, prompt: Text("What should \(agent.displayName) do each time?"), axis: .vertical)
+                    .labelsHidden()
+                    .lineLimit(5...12)
+                if prompt.unicodeScalars.count > Self.maxPrompt {
+                    Text("\(prompt.unicodeScalars.count.formatted()) of \(Self.maxPrompt.formatted()) characters. Hermes doesn’t accept more.").foregroundStyle(.orange)
+                }
+            }
+            Section {
+                TextField("Send results to", text: $deliver, prompt: Text("local"))
+            } footer: {
+                Text("“local” keeps them on the server, where they show under Past Runs. A platform such as “discord” or “telegram” messages you there.")
+                    .foregroundStyle(.secondary)
+            }
+            if let error { Text(model.shown(error)).foregroundStyle(.orange) }
+        }
+        .formStyle(.grouped)
+        .frame(width: 480)
+        .navigationTitle(job == nil ? "New Routine" : "Edit Routine")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button(job == nil ? "Create" : "Save", action: save).disabled(!isValid || saving)
+            }
+        }
+        .onAppear {
+            guard let job else { return }
+            name = job.name ?? ""
+            schedule = job.scheduleExpression ?? job.scheduleDisplay ?? ""
+            prompt = job.prompt ?? ""
+            deliver = job.deliver ?? "local"
+        }
+    }
+
+    private var isValid: Bool {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        return !n.isEmpty && n.unicodeScalars.count <= Self.maxName && prompt.unicodeScalars.count <= Self.maxPrompt
+            && !schedule.trimmingCharacters(in: .whitespaces).isEmpty
+            && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func save() {
+        saving = true
+        error = nil
+        Task {
+            do {
+                try await model.saveRoutine(agent, job, name: name, schedule: schedule, prompt: prompt, deliver: deliver)
+                dismiss()
+            } catch {
+                self.error = (error as? HermesError)?.fullMessage ?? error.localizedDescription
+            }
+            saving = false
+        }
     }
 }
 
@@ -176,6 +260,8 @@ private struct RoutineDetailView: View {
     @State private var loading = true
     @State private var loadError: String?
     @State private var confirmingRun = false
+    @State private var editing = false
+    @State private var confirmingDelete = false
     @State private var actionError: String?
     @State private var working = false
 
@@ -242,6 +328,17 @@ private struct RoutineDetailView: View {
         } message: {
             Text("It runs on your Hermes server right away and may message you, as it does on schedule.")
         }
+        .sheet(isPresented: $editing) { RoutineEditor(agent: agent, job: job) }
+        .confirmationDialog("Delete “\(job.displayName)”?", isPresented: $confirmingDelete) {
+            Button("Delete Routine", role: .destructive) {
+                perform {
+                    try await agent.client.deleteJob(job.id)
+                    model.showRoutines(agent)
+                }
+            }
+        } message: {
+            Text("It’s removed from your Hermes server and won’t run again. You can’t undo this. Pausing keeps it.")
+        }
         .task { await loadRuns() }
     }
 
@@ -275,6 +372,10 @@ private struct RoutineDetailView: View {
                     Label(job.isPaused ? "Resume" : "Pause", systemImage: job.isPaused ? "play.circle" : "pause.circle")
                 }
                 .buttonStyle(.glass)
+                Button { editing = true } label: { Label("Edit…", systemImage: "pencil") }
+                    .buttonStyle(.glass)
+                Button(role: .destructive) { confirmingDelete = true } label: { Label("Delete…", systemImage: "trash") }
+                    .buttonStyle(.glass)
             }
             .disabled(working)
         }
@@ -365,4 +466,11 @@ private struct RunSection: View {
         if cal.isDateInYesterday(d) { return String(localized: "Yesterday \(d.formatted(date: .omitted, time: .shortened))") }
         return d.formatted(.dateTime.weekday(.wide).month().day().hour().minute())
     }
+}
+
+/// The routine editor on its own, for headless snapshots.
+public struct RoutineEditorPreview: View {
+    let agent: AgentState
+    public init(agent: AgentState) { self.agent = agent }
+    public var body: some View { RoutineEditor(agent: agent, job: agent.jobs.first) }
 }

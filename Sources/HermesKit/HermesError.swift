@@ -29,6 +29,16 @@ public enum HermesError: Error, Sendable, Equatable {
     case decoding(String)
     /// The agent run ended in failure (SSE run.failed etc.).
     case runFailed(String)
+    /// The reply was cut off: the connection dropped, or Hermes restarted mid-turn.
+    case interrupted(String?)
+    /// The server no longer knows this run, so there is nothing left to wait for.
+    case runLost
+    /// Hermes restarted mid-turn and can't tell whether it finished. The chat is held until
+    /// someone acknowledges it.
+    case runUnknown
+    /// 409 `permission_denied`: this chat belongs to another platform (Discord, the CLI, …), and
+    /// Hermes doesn't let API keys write to it.
+    case readOnlyChat
     case cancelled
 }
 
@@ -72,6 +82,14 @@ extension HermesError: LocalizedError {
             "The server sent a response this app doesn’t understand."
         case .runFailed(let msg):
             msg.isEmpty ? "The agent couldn’t finish this reply." : msg
+        case .interrupted:
+            "The reply was cut off."
+        case .runLost:
+            "The server has no record of this reply."
+        case .runUnknown:
+            "Hermes restarted before this reply finished."
+        case .readOnlyChat:
+            "Cohort can’t send messages to this chat."
         case .cancelled:
             "Cancelled."
         }
@@ -105,6 +123,14 @@ extension HermesError: LocalizedError {
             code.map { "Error code: \($0)" }
         case .decoding(let detail):
             "The server may be running a newer or older Hermes than this app expects. (\(detail))"
+        case .interrupted(let detail):
+            [detail, "What arrived is kept above. You can send the message again."].compactMap { $0 }.joined(separator: " ")
+        case .runLost:
+            "Hermes may have restarted. If the reply doesn’t appear, send the message again."
+        case .runUnknown:
+            "It can’t tell whether the work was done, so it’s holding new messages in this chat. Check anything that matters, then continue."
+        case .readOnlyChat:
+            "It started on another platform, and Hermes only lets an API key write to chats started through its API. Reply there, or start a new chat here."
         case .runFailed:
             "Try sending the message again."
         case .cancelled:

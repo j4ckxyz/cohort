@@ -34,7 +34,7 @@ public nonisolated struct ComposerAttachment: Identifiable, Equatable, Sendable 
 
     var textLength: Int {
         if case .document(let text, let note) = payload {
-            return OutgoingMessage.attachedFileBlock(name: name, body: text, note: note).count
+            return OutgoingMessage.attachedFileBlock(name: name, body: text, note: note).unicodeScalars.count + 2
         }
         return 0
     }
@@ -227,19 +227,21 @@ nonisolated enum AttachmentLoader {
     static func document(_ text: String, name: String, kindLabel: String, budget: Int) throws -> ComposerAttachment {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw AttachmentFailure(name: name, reason: "it’s empty.") }
-        let overhead = OutgoingMessage.attachedFileBlock(name: name, body: "", note: "cut short: showing the first 0000000 of 0000000 characters").count
+        let overhead = OutgoingMessage.attachedFileBlock(name: name, body: "", note: "cut short: showing the first 0000000 of 0000000 characters").unicodeScalars.count + 2
         let room = budget - overhead
         guard room >= 500 else {
             throw AttachmentFailure(name: name, reason: "the message already has as much text as Hermes accepts (64 KB). Send this one separately.")
         }
-        if trimmed.count <= room {
+        // Hermes counts code points, and an emoji can be several.
+        let length = trimmed.unicodeScalars.count
+        if length <= room {
             return ComposerAttachment(name: name, payload: .document(text: trimmed, note: nil),
                                       detail: "\(kindLabel) · \(byteString(trimmed.utf8.count))")
         }
-        let cut = String(trimmed.prefix(room))
-        let note = "cut short: showing the first \(cut.count) of \(trimmed.count) characters"
+        let cut = String(String.UnicodeScalarView(trimmed.unicodeScalars.prefix(room)))
+        let note = "cut short: showing the first \(room) of \(length) characters"
         return ComposerAttachment(name: name, payload: .document(text: cut, note: note),
-                                  detail: "\(kindLabel) · cut short (\(Int(Double(cut.count) / Double(trimmed.count) * 100))%)")
+                                  detail: "\(kindLabel) · cut short (\(Int(Double(room) / Double(length) * 100))%)")
     }
 
     /// UTF-8 (or UTF-16 with a BOM) text with no NUL bytes; `nil` for binary data.

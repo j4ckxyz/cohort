@@ -8,6 +8,8 @@ struct SidebarView: View {
     @State private var keyEditing: AgentState?
     @State private var avatarPicking: AgentState?
     @State private var removing: AgentState?
+    @State private var renamingChat: ChatRef?
+    @State private var deletingChat: ChatRef?
     /// How many chats each expanded agent shows before "Show More".
     @State private var limits: [UUID: Int] = [:]
 
@@ -30,6 +32,17 @@ struct SidebarView: View {
             if case .session(let a, _) = new { model.expandedAgents.insert(a) }
         }
         .sheet(item: $renaming) { RenameSheet(agent: $0) }
+        .sheet(item: $renamingChat) { RenameChatSheet(agent: $0.agent, session: $0.session) }
+        .confirmationDialog(
+            "Delete “\(deletingChat.map { model.shown(SessionRow.title(of: $0.session)) } ?? "")”?",
+            isPresented: Binding(get: { deletingChat != nil }, set: { if !$0 { deletingChat = nil } }),
+            presenting: deletingChat
+        ) { chat in
+            Button("Delete Chat", role: .destructive) { Task { await model.deleteSession(chat.agent, chat.session) } }
+            Button("Archive Instead") { Task { await model.archiveSession(chat.agent, chat.session) } }
+        } message: { chat in
+            Text("This deletes the chat and its messages from \(chat.agent.displayName)’s server, for every app that uses it. You can’t undo this. Archiving only hides it.")
+        }
         .sheet(item: $keyEditing) { KeySheet(agent: $0) }
         .fileImporter(isPresented: Binding(get: { avatarPicking != nil }, set: { if !$0 { avatarPicking = nil } }),
                       allowedContentTypes: [.image]) { result in
@@ -51,6 +64,12 @@ struct SidebarView: View {
         }
     }
 
+    private struct ChatRef: Identifiable {
+        let agent: AgentState
+        let session: HermesSession
+        var id: String { "\(agent.id)/\(session.id)" }
+    }
+
     /// Agent row, then (when expanded) its chats as their own selectable rows. Built by hand rather
     /// than with DisclosureGroup so the chevron sits centred beside the avatar.
     @ViewBuilder
@@ -66,16 +85,19 @@ struct SidebarView: View {
 
         if isOpen {
             let sessions = model.showAutomatedRuns
-                ? agent.allSessions.sorted { ($0.activityDate ?? .distantPast) > ($1.activityDate ?? .distantPast) }
-                : agent.conversations
+                ? AgentState.pinnedFirst(agent.allSessions.sorted { ($0.activityDate ?? .distantPast) > ($1.activityDate ?? .distantPast) })
+                : agent.listedConversations
             let limit = limits[agent.id] ?? 30
             ForEach(sessions.prefix(limit)) { session in
                 SessionRow(agent: agent, session: session)
                     .padding(.leading, 22)
                     .tag(SidebarItem.session(agent: agent.id, id: session.id))
                     .contextMenu {
+                        Button(session.pinned == true ? "Unpin Chat" : "Pin Chat") { Task { await model.togglePin(agent, session) } }
+                        Button("Rename Chat…") { renamingChat = ChatRef(agent: agent, session: session) }
+                        Divider()
                         Button("Archive Chat") { Task { await model.archiveSession(agent, session) } }
-                        Button("Delete Chat", role: .destructive) { Task { await model.deleteSession(agent, session) } }
+                        Button("Delete Chat…", role: .destructive) { deletingChat = ChatRef(agent: agent, session: session) }
                     }
             }
             if sessions.count > limit {
@@ -268,6 +290,9 @@ struct SessionRow: View {
                 .fontWeight(unread ? .semibold : .regular)
                 .foregroundStyle(kind == .conversation ? .primary : .secondary)
             Spacer(minLength: 4)
+            if session.pinned == true {
+                Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.tertiary).accessibilityLabel("Pinned")
+            }
             if model.isWorking(agent, session: session.id) {
                 Image(systemName: "ellipsis")
                     .font(.caption.weight(.bold))
@@ -284,14 +309,17 @@ struct SessionRow: View {
     }
 
     /// A lone routine delivery reads "[Cron delivery: Name] …" — show the routine's name.
-    private var routineName: String? {
+    private var routineName: String? { Self.routineName(of: session) }
+    private var title: String { Self.title(of: session) }
+
+    private static func routineName(of session: HermesSession) -> String? {
         guard let p = session.preview, case .cronDelivery(let job) = MessageWrapper.parse(p).kind else { return nil }
         return job
     }
 
-    private var title: String {
+    static func title(of session: HermesSession) -> String {
         if let t = session.title, !t.isEmpty { return t }
-        if let routineName { return routineName }
+        if let name = routineName(of: session) { return name }
         if let p = session.preview, !p.isEmpty, case let line = MessageContent.preview(p), !line.isEmpty { return line }
         return String(localized: "Untitled Chat")
     }
@@ -357,6 +385,35 @@ private struct RenameSheet: View {
             ToolbarItem(placement: .confirmationAction) { Button("Rename") { model.rename(agent, to: name); dismiss() } }
         }
         .onAppear { name = agent.account.customName ?? "" }
+    }
+}
+
+private struct RenameChatSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let agent: AgentState
+    let session: HermesSession
+    @State private var title = ""
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("Name", text: $title)
+            } footer: {
+                Text("The name changes on the server, so other apps see it too.").foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 380)
+        .navigationTitle("Rename Chat")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Rename") { Task { await model.renameSession(agent, session, to: title) }; dismiss() }
+                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .onAppear { title = session.title ?? "" }
     }
 }
 

@@ -44,5 +44,12 @@ let package = Package(
         .executableTarget(name: "CohortProbe", dependencies: ["HermesKit"]),
 
         .testTarget(name: "HermesKitTests", dependencies: ["HermesKit"]),
+
+        // App state against Scripts/mock_hermes_server.py (needs python3, no network).
+        .testTarget(
+            name: "CohortUITests",
+            dependencies: ["CohortUI", "HermesKit"],
+            swiftSettings: [.defaultIsolation(MainActor.self)]
+        ),
     ]
 )

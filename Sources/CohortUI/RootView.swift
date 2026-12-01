@@ -48,6 +48,11 @@ public struct RootView: View {
         .sheet(isPresented: $model.presentingAddAgent) { AddAgentSheet() }
         .sheet(isPresented: $model.presentingNewBot) { NewBotSheet() }
         .sheet(isPresented: $model.presentingHelp) { HelpView() }
+        .alert(model.alert?.title ?? "", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } }),
+               presenting: model.alert) { _ in
+            Button("OK") {}
+        } message: { Text(model.shown($0.message)) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.becameActive() }
     }
 }
 

@@ -37,8 +37,16 @@ public final class AgentState: Identifiable {
     public var customAvatar: NSImage?
     /// A new chat that has not been sent yet (or is mid-first-turn).
     var draft: ConversationState?
+    /// The draft wasn't asked for (there was nothing else to show), so a real chat may replace it.
+    @ObservationIgnored var draftIsPlaceholder = false
     /// Sources that returned conversations last time; nil until the first full probe.
     var activeSources: Set<String>?
+    /// What this bot can run, do and use; loaded when something needs to show it.
+    public internal(set) var modelOptions: ModelOptions?
+    public internal(set) var skills: [HermesSkill]?
+    public internal(set) var toolsets: [HermesToolset]?
+    /// Counts connection attempts, so a slow one can't overwrite the result of a newer one.
+    @ObservationIgnored var attempt = 0
 
     init(account: AgentAccount, apiKey: String) {
         self.id = account.id
@@ -64,6 +72,13 @@ public final class AgentState: Identifiable {
     public var conversations: [HermesSession] {
         allSessions.filter(SessionClassifier.isUserFacing)
             .sorted { ($0.activityDate ?? .distantPast) > ($1.activityDate ?? .distantPast) }
+    }
+
+    /// Conversations for the sidebar: pinned chats first.
+    public var listedConversations: [HermesSession] { Self.pinnedFirst(conversations) }
+
+    static func pinnedFirst(_ sessions: [HermesSession]) -> [HermesSession] {
+        sessions.filter { $0.pinned == true } + sessions.filter { $0.pinned != true }
     }
 
     public var automatedSessions: [HermesSession] {
@@ -96,7 +111,11 @@ public final class AgentState: Identifiable {
 @Observable
 public final class AppModel {
     public var agents: [AgentState] = []
-    public var selection: SidebarItem?
+    public var selection: SidebarItem? {
+        didSet { if selection != oldValue { shownChats.removeAll() } }
+    }
+    /// Something went wrong that isn't about the chat on screen.
+    public var alert: AppAlert?
     public var searchText = ""
     public var showInspector = true
     public var presentingAddAgent = false
@@ -138,6 +157,24 @@ public final class AppModel {
     /// Bots being set up on a server. They show in the sidebar until they come online.
     public private(set) var pendingBots: [PendingBot]
 
+    /// The chat an agent's own row is showing. Kept while that row is selected, so a message
+    /// arriving in another chat can't swap the one you're reading or typing in.
+    @ObservationIgnored private var shownChats: [UUID: String] = [:]
+    /// Chats archived or deleted from here, and when: a list fetched before that still has them.
+    @ObservationIgnored private var removedChats: [String: Date] = [:]
+    /// Runs being followed since launch, so reconnecting doesn't follow them twice.
+    @ObservationIgnored private var followedRuns: Set<String> = []
+    /// Chats whose turn from this Mac is just ending: nobody else is working in them.
+    @ObservationIgnored private var settling: Set<String> = []
+    @ObservationIgnored public var notifier: (any Notifier)?
+    /// Cohort is the frontmost app. Replaced in tests.
+    @ObservationIgnored var isAppActive: () -> Bool = { NSApp?.isActive ?? true }
+
+    public struct AppAlert: Equatable {
+        public var title: String
+        public var message: String
+    }
+
     struct WorkingTurn: Equatable { var agentID: UUID; var sessionID: String? }
 
     public init(store: AccountStore, secrets: SecretStore, defaults: UserDefaults = .standard) {
@@ -158,18 +195,21 @@ public final class AppModel {
             agent.customAvatar = loadAvatar(account.id)
             agents.append(agent)
         }
+        if let problem = store.loadProblem { alert = AppAlert(title: "Some Agents Couldn’t Be Loaded", message: problem) }
     }
 
     #if COHORT_DEV_SEED
     /// Testing builds only (`COHORT_DEV_SEED=1 Scripts/build-app.sh`): if there are no agents and a
     /// one-time `cohort-seed.json` ({"server", "apiKey", "profile"?}) sits in the sandbox temp dir,
-    /// run exactly what the setup page's Connect button runs, then delete the file.
+    /// run exactly what the setup page's Connect button runs, then delete the file. An optional
+    /// "keys" object ({"profile": "key"}) then gives the other profiles found on that server their keys.
     public func seedFromDevFileIfNeeded() async {
         let url = FileManager.default.temporaryDirectory.appending(path: "cohort-seed.json")
         guard let data = try? Data(contentsOf: url) else { return }
         try? FileManager.default.removeItem(at: url)
-        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: String],
-              let server = obj["server"], let key = obj["apiKey"] else { return }
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let server = obj["server"] as? String, let key = obj["apiKey"] as? String else { return }
+        let profileKeys = obj["keys"] as? [String: String] ?? [:]
         guard agents.isEmpty else {
             // Agents already set up but their keys couldn't be read: give that server's agents the key.
             let base = (try? HermesEndpoint.parse(server, profile: nil))?.baseURL
@@ -179,7 +219,13 @@ public final class AppModel {
             }
             return
         }
-        _ = try? await addAgent(address: server, profile: obj["profile"], apiKey: key)
+        let added = try? await addAgent(address: server, profile: obj["profile"] as? String, apiKey: key)
+        for agent in agents where agent !== added {
+            if let profile = agent.account.endpoint.profile, let profileKey = profileKeys[profile] {
+                await updateKey(agent, key: profileKey)
+            }
+        }
+        selection = added.map { .agent($0.id) } ?? selection
     }
     #endif
 
@@ -336,35 +382,49 @@ public final class AppModel {
     }
 
     public func connect(_ agent: AgentState) async {
-        agent.connection = .connecting
+        agent.attempt += 1
+        let attempt = agent.attempt
+        // A bot waiting for a key keeps its key field: swapping it for a spinner on every retry
+        // would throw away what's been typed.
+        if !agent.needsKey { agent.connection = .connecting }
         do {
-            agent.server = try await agent.client.negotiate()
+            let server = try await agent.client.negotiate()
+            guard attempt == agent.attempt else { return }
+            agent.server = server
             agent.activeSources = nil
             agent.connection = .connected
             await refresh(agent)
+            resumeRuns(of: agent)
             if refreshTask != nil { scanSourcesIfNeeded(agent) }
             await discoverSiblings(of: agent)
-        } catch let e as HermesError {
-            agent.connection = .failed(e)
         } catch {
-            agent.connection = .failed(.decoding(error.localizedDescription))
+            guard attempt == agent.attempt else { return }
+            agent.connection = .failed(error as? HermesError ?? .decoding(error.localizedDescription))
         }
     }
 
     public func refresh(_ agent: AgentState) async {
         guard let server = agent.server else { return }
         if server.canBrowseHistory {
+            let asked = Date()
+            let knownThen = Set(agent.allSessions.map(\.id))
             do {
                 // Full probe of every known platform on first load, then only the ones in use.
                 let probe = (agent.activeSources ?? HermesClient.conversationalSources).union(knownSources(agent))
                 let result = try await agent.client.listConversations(probing: probe)
-                agent.allSessions = result.sessions
-                agent.activeSources = result.activeSources
+                // A platform that couldn't be listed this time keeps the chats we had, and is asked again.
+                agent.activeSources = result.activeSources.union(result.failedSources)
                 if baselines[agent.id.uuidString] == nil {
                     baselines[agent.id.uuidString] = Date().timeIntervalSince1970
                     defaults.set(baselines, forKey: "unreadBaselines")
                 }
                 if agent.connection != .connected { agent.connection = .connected }
+                let listed = Set(result.sessions.map(\.id))
+                let kept = agent.allSessions.filter { old in
+                    !listed.contains(old.id)
+                        && (result.failedSources.contains(old.source?.lowercased() ?? "") || !knownThen.contains(old.id))
+                }
+                await update(agent, to: result.sessions + kept, asked: asked)
             } catch let e as HermesError {
                 if case .cancelled = e { return }
                 agent.connection = .failed(e)
@@ -397,7 +457,7 @@ public final class AppModel {
         refreshTask = Task {
             await connectAll()
             if selection == nil, let first = pinnedAgents.first ?? otherAgents.first { selection = .agent(first.id) }
-            resumeBackgroundWork()
+            for bot in pendingBots where bot.failure == nil { watch(bot) }
             for agent in agents where agent.server != nil { scanSourcesIfNeeded(agent) }
             var lastFull = Date()
             while !Task.isCancelled {
@@ -419,37 +479,39 @@ public final class AppModel {
         }
     }
 
-    /// Merge the newest sessions; open chats that changed pull their new messages in.
+    /// Merge the newest sessions.
     func poll(_ agent: AgentState) async {
+        let asked = Date()
         guard agent.server?.canBrowseHistory == true,
               let recent = try? await agent.client.listSessions(limit: 40).data else { return }
-        var changed: [HermesSession] = []
-        var sessions = agent.allSessions
-        var index = Dictionary(uniqueKeysWithValues: sessions.enumerated().map { ($1.id, $0) })
         for s in recent {
-            if let i = index[s.id] {
-                let old = sessions[i]
-                if old.message_count != s.message_count || old.activityDate != s.activityDate || old.title != s.title {
-                    sessions[i] = s
-                    changed.append(s)
-                }
-            } else {
-                index[s.id] = sessions.count
-                sessions.append(s)
-                changed.append(s)
-            }
             if let src = s.source?.lowercased(), !SessionClassifier.automatedSources.contains(src) {
                 agent.activeSources?.insert(src)
             }
         }
-        await checkRemoteWork(agent, changed: changed)
-        guard !changed.isEmpty else { return }
-        agent.allSessions = sessions
+        // Read only now: chats may have come and gone while we waited.
+        let fresh = Dictionary(recent.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let known = Set(agent.allSessions.map(\.id))
+        await update(agent, to: agent.allSessions.map { fresh[$0.id] ?? $0 } + recent.filter { !known.contains($0.id) }, asked: asked)
+    }
+
+    /// Take on a newer list of chats, fetched at `asked`. Open chats that changed pull their new
+    /// messages in, whichever kind of refresh noticed first.
+    private func update(_ agent: AgentState, to list: [HermesSession], asked: Date) async {
+        let list = list.filter { s in removedChats["\(agent.id)/\(s.id)"].map { $0 < asked } ?? true }
+        let old = Dictionary(agent.allSessions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let changed = list.filter { s in
+            guard let o = old[s.id] else { return true }
+            return o.message_count != s.message_count || o.activityDate != s.activityDate
+        }
+        if list != agent.allSessions { agent.allSessions = list }
         for s in changed where SessionClassifier.kind(of: s) == .conversation {
             guard let c = conversations["\(agent.id)/\(s.id)"], c.isLoaded else { continue }
             await c.sync()
-            if isDisplayed(c), NSApp?.isActive ?? true { markSeen(agent, sessionID: s.id) }
+            markSeenIfDisplayed(c)
         }
+        await checkRemoteWork(agent, changed: changed)
+        updateBadge()
     }
 
     /// The conversation currently on screen.
@@ -486,9 +548,19 @@ public final class AppModel {
         guard let item, let agent = agent(item.agentID) else { return nil }
         switch item {
         case .agent:
-            if let draft = agent.draft { return draft }
-            if let latest = agent.latest { return conversation(agent: agent, sessionID: latest.id) }
-            return newDraft(for: agent)
+            let latest = agent.latest
+            if let draft = agent.draft {
+                guard agent.draftIsPlaceholder, draft.isDisposable, latest != nil else { return draft }
+                agent.draft = nil
+            }
+            if let id = shownChats[agent.id], agent.allSessions.contains(where: { $0.id == id }) {
+                return conversation(agent: agent, sessionID: id)
+            }
+            if let latest {
+                if selection == item { shownChats[agent.id] = latest.id }
+                return conversation(agent: agent, sessionID: latest.id)
+            }
+            return newDraft(for: agent, placeholder: true)
         case .session(_, let id):
             return conversation(agent: agent, sessionID: id)
         case .routines:
@@ -505,16 +577,29 @@ public final class AppModel {
     }
 
     @discardableResult
-    private func newDraft(for agent: AgentState) -> ConversationState {
+    private func newDraft(for agent: AgentState, placeholder: Bool = false) -> ConversationState {
         let c = ConversationState(agent: agent, sessionID: nil, app: self)
         agent.draft = c
+        agent.draftIsPlaceholder = placeholder
         return c
     }
 
     public func startNewChat(in agent: AgentState? = nil) {
         guard let agent = agent ?? self.agent(selection?.agentID) ?? agents.first else { return }
-        newDraft(for: agent)
+        // A chat you've started typing in but not sent is the new chat.
+        if let draft = agent.draft, draft.sessionID == nil, !draft.isDisposable {
+            agent.draftIsPlaceholder = false
+        } else {
+            newDraft(for: agent)
+        }
         selection = .agent(agent.id)
+    }
+
+    /// A new chat with the same bot, holding what couldn't be sent in `c`.
+    public func startNewChat(carrying c: ConversationState) {
+        startNewChat(in: c.agent)
+        guard let draft = c.agent.draft, draft !== c else { return }
+        draft.takeOver(from: c)
     }
 
     /// Called when a draft obtains a server session id.
@@ -557,11 +642,15 @@ public final class AppModel {
                 remoteWork[key] = nil
                 continue
             }
+            guard !settling.contains(key) else { remoteWork[key] = nil; continue }
             guard let latest = try? await agent.client.messages(sessionID: s.id, limit: 1).messages.last else { continue }
             let midTurn = latest.role == "tool"
                 || (latest.role == "assistant" && !(latest.tool_calls ?? []).isEmpty)
                 || (latest.role == "user" && latest.timelineEvent == nil && !Self.isRoutineDelivery(latest))
             remoteWork[key] = midTurn ? now : nil
+            if !midTurn, latest.role == "assistant" || Self.isRoutineDelivery(latest), isUnread(agent, s) {
+                notify(agent, sessionID: s.id, text: MessageWrapper.parse(latest.text).body)
+            }
         }
         // Nothing new for two minutes: whatever it was has stopped.
         for (key, seen) in remoteWork where key.hasPrefix(agent.id.uuidString + "/") && now.timeIntervalSince(seen) > 120 {
@@ -572,12 +661,17 @@ public final class AppModel {
     func runStarted(_ run: PendingRun) {
         pendingRuns.removeAll { $0.runID == run.runID }
         pendingRuns.append(run)
+        followedRuns.insert(run.runID)
         savePendingRuns()
         // A brand-new chat shows up in the sidebar (with its "working" dots) straight away.
         if let agent = agent(run.agentID) { Task { await poll(agent) } }
     }
 
+    /// Cohort stopped following a run it couldn't see the end of. It's picked up again later.
+    func runParked(_ runID: String) { followedRuns.remove(runID) }
+
     func runEnded(_ runID: String) {
+        followedRuns.remove(runID)
         guard pendingRuns.contains(where: { $0.runID == runID }) else { return }
         pendingRuns.removeAll { $0.runID == runID }
         savePendingRuns()
@@ -587,51 +681,136 @@ public final class AppModel {
         defaults.set(try? JSONEncoder().encode(pendingRuns), forKey: "pendingRuns")
     }
 
-    /// After launch: follow runs that were still going when Cohort quit, and keep watching for
-    /// bots that were being set up.
-    private func resumeBackgroundWork() {
-        for run in pendingRuns {
-            guard let agent = agent(run.agentID), agent.server?.supportsRuns == true else {
+    /// Follow runs that were still going when Cohort quit. Runs of an agent that can't be reached
+    /// right now wait until it connects.
+    private func resumeRuns(of agent: AgentState) {
+        for run in pendingRuns where run.agentID == agent.id && !followedRuns.contains(run.runID) {
+            guard agent.server?.supportsRuns == true else {
                 runEnded(run.runID)
                 continue
             }
-            conversation(agent: agent, sessionID: run.sessionID).resume(run)
+            if conversation(agent: agent, sessionID: run.sessionID).resume(run) { followedRuns.insert(run.runID) }
         }
-        for bot in pendingBots where bot.failure == nil { watch(bot) }
     }
 
     /// Called when a turn finishes — refresh previews and promote the draft into the list.
-    func turnFinished(_ c: ConversationState) async {
+    func turnFinished(_ c: ConversationState, replied: Bool = false) async {
         workingTurns[ObjectIdentifier(c)] = nil
+        let key = c.sessionID.map { "\(c.agent.id.uuidString)/\($0)" }
+        if let key { settling.insert(key) }
         await refresh(c.agent)
         await c.sync()
+        if let key { settling.remove(key) }
         if c.agent.draft === c, let id = c.sessionID, c.agent.conversations.contains(where: { $0.id == id }) {
             c.agent.draft = nil
             if selection == .agent(c.agent.id) { selection = .session(agent: c.agent.id, id: id) }
         }
-        if let id = c.sessionID { markSeen(c.agent, sessionID: id) }
+        // Only what you can see counts as read: a reply that lands in another chat gets its dot.
+        markSeenIfDisplayed(c)
+        if replied, let id = c.sessionID, let reply = c.items.last(where: { $0.role == .assistant }) {
+            notify(c.agent, sessionID: id, text: reply.text.isEmpty ? "Sent you something." : reply.text)
+        }
+        updateBadge()
+    }
+
+    private func forget(_ agent: AgentState, _ session: HermesSession) {
+        removedChats["\(agent.id)/\(session.id)"] = .now
+        agent.allSessions.removeAll { $0.id == session.id }
+        if shownChats[agent.id] == session.id { shownChats[agent.id] = nil }
+        if selection == .session(agent: agent.id, id: session.id) { selection = .agent(agent.id) }
+        updateBadge()
+    }
+
+    private func attempt(_ what: String, _ work: () async throws -> Void) async {
+        do {
+            try await work()
+        } catch {
+            alert = AppAlert(title: what, message: (error as? HermesError)?.fullMessage ?? error.localizedDescription)
+        }
     }
 
     /// Hide a chat on the server (kept and resumable — the non-destructive alternative to delete).
     public func archiveSession(_ agent: AgentState, _ session: HermesSession) async {
-        do {
+        await attempt("Couldn’t Archive the Chat") {
             try await agent.client.setArchived(session.id, true)
-            agent.allSessions.removeAll { $0.id == session.id }
-            if selection == .session(agent: agent.id, id: session.id) { selection = .agent(agent.id) }
-        } catch {
-            NSSound.beep()
+            forget(agent, session)
         }
     }
 
     public func deleteSession(_ agent: AgentState, _ session: HermesSession) async {
-        do {
+        await attempt("Couldn’t Delete the Chat") {
             try await agent.client.deleteSession(session.id)
-            agent.allSessions.removeAll { $0.id == session.id }
             conversations["\(agent.id)/\(session.id)"] = nil
-            if selection == .session(agent: agent.id, id: session.id) { selection = .agent(agent.id) }
-        } catch {
-            NSSound.beep()
+            if agent.draft?.sessionID == session.id { agent.draft = nil }
+            forget(agent, session)
         }
+    }
+
+    public func renameSession(_ agent: AgentState, _ session: HermesSession, to title: String) async {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, title != session.title else { return }
+        await attempt("Couldn’t Rename the Chat") {
+            try await agent.client.renameSession(session.id, title: title)
+            if let i = agent.allSessions.firstIndex(where: { $0.id == session.id }) { agent.allSessions[i].title = title }
+        }
+    }
+
+    public func togglePin(_ agent: AgentState, _ session: HermesSession) async {
+        let pin = session.pinned != true
+        await attempt(pin ? "Couldn’t Pin the Chat" : "Couldn’t Unpin the Chat") {
+            try await agent.client.setPinned(session.id, pin)
+            if let i = agent.allSessions.firstIndex(where: { $0.id == session.id }) { agent.allSessions[i].pinned = pin }
+        }
+    }
+
+    // MARK: Models, skills and tools
+
+    func chosenModel(_ agent: AgentState, sessionID: String) -> ModelChoice? {
+        defaults.data(forKey: "chatModel.\(agent.id)/\(sessionID)").flatMap { try? JSONDecoder().decode(ModelChoice.self, from: $0) }
+    }
+
+    func saveModel(_ choice: ModelChoice, _ agent: AgentState, sessionID: String) {
+        defaults.set(try? JSONEncoder().encode(choice), forKey: "chatModel.\(agent.id)/\(sessionID)")
+    }
+
+    func loadModelOptions(_ agent: AgentState) async {
+        guard agent.server?.canPickModel == true, agent.modelOptions == nil else { return }
+        agent.modelOptions = try? await agent.client.modelOptions()
+    }
+
+    func loadSkills(_ agent: AgentState) async {
+        guard agent.server?.canListSkills == true, agent.skills == nil || agent.toolsets == nil else { return }
+        agent.skills = try? await agent.client.skills()
+        agent.toolsets = try? await agent.client.toolsets()
+    }
+
+    // MARK: Notifications
+
+    /// You're looking at this chat right now.
+    private func isViewing(_ agent: AgentState, sessionID: String) -> Bool {
+        guard isAppActive(), let c = conversation(for: selection) else { return false }
+        return c.agent === agent && c.sessionID == sessionID
+    }
+
+    private func notify(_ agent: AgentState, sessionID: String, text: String) {
+        guard appearance.notifications, !isViewing(agent, sessionID: sessionID) else { return }
+        let body = MessageContent.preview(text)
+        notifier?.post(id: "\(agent.id)/\(sessionID)", title: agent.displayName,
+                       body: appearance.hidePersonalInfo ? "New message" : String(body.prefix(240)),
+                       selection: .session(agent: agent.id, id: sessionID))
+    }
+
+    /// The agent is waiting for an answer before it goes on.
+    func promptAppeared(_ c: ConversationState, _ prompt: RunPrompt) {
+        guard let id = c.sessionID else { return }
+        notify(c.agent, sessionID: id, text: prompt.kind == .approval ? "Needs your approval: \(prompt.command ?? prompt.text)" : prompt.text)
+    }
+
+    func updateBadge() {
+        guard let notifier else { return }
+        notifier.setBadge(!appearance.notifications ? 0 : agents.reduce(0) { n, agent in
+            n + agent.conversations.prefix(10).filter { isUnread(agent, $0) }.count
+        })
     }
 
     // MARK: Routines
@@ -643,6 +822,24 @@ public final class AppModel {
     func refreshJobs(_ agent: AgentState) async {
         guard agent.server?.canListJobs == true else { return }
         if let jobs = try? await agent.client.listJobs() { agent.jobs = jobs; agent.jobsError = nil }
+    }
+
+    /// Create a routine, or change the parts of `job` that differ.
+    func saveRoutine(_ agent: AgentState, _ job: HermesJob?, name: String, schedule: String, prompt: String, deliver: String) async throws {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines), schedule = schedule.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deliver = deliver.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let job {
+            var changes: [String: String] = [:]
+            if name != job.name { changes["name"] = name }
+            // Unchanged schedules aren't sent: Hermes would restart an interval from now.
+            if schedule != (job.scheduleExpression ?? job.scheduleDisplay) { changes["schedule"] = schedule }
+            if prompt != job.prompt { changes["prompt"] = prompt }
+            if !deliver.isEmpty, deliver != job.deliver ?? "local" { changes["deliver"] = deliver }
+            if !changes.isEmpty { try await agent.client.updateJob(job.id, changes) }
+        } else {
+            try await agent.client.createJob(name: name, schedule: schedule, prompt: prompt, deliver: deliver.isEmpty ? "local" : deliver)
+        }
+        await refreshJobs(agent)
     }
 
     // MARK: New bots
@@ -784,10 +981,23 @@ public final class AppModel {
         agent.conversations.prefix(10).contains { isUnread(agent, $0) }
     }
 
+    /// Read it, if it's the chat on screen and you're there to see it.
+    func markSeenIfDisplayed(_ c: ConversationState) {
+        guard let id = c.sessionID, isAppActive(), isDisplayed(c) else { return }
+        markSeen(c.agent, sessionID: id)
+    }
+
+    /// Cohort came to the front: whatever chat it shows is now being read.
+    public func becameActive() {
+        if let c = conversation(for: selection), c.isLoaded { markSeenIfDisplayed(c) }
+    }
+
     func markSeen(_ agent: AgentState, sessionID: String) {
         let t = agent.allSessions.first(where: { $0.id == sessionID })?.activityDate?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
         seen["\(agent.id)/\(sessionID)"] = max(t, Date().timeIntervalSince1970)
         defaults.set(seen, forKey: "seenActivity")
+        notifier?.clear(id: "\(agent.id)/\(sessionID)")
+        updateBadge()
     }
 }
 

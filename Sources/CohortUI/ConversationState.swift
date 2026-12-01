@@ -24,6 +24,8 @@ public struct ChatItem: Identifiable, Equatable {
     /// Photos, videos, YouTube links and attachments shown under the bubble.
     public var media: [MediaRef] = []
     public var event: TimelineEvent?
+    /// Why this message didn't reach the server (it can be sent again).
+    public var failure: HermesError?
 
     public struct Quote: Equatable {
         public var text: String
@@ -40,6 +42,45 @@ public struct ChatItem: Identifiable, Equatable {
         /// What the tool returned (truncated for display).
         public var result: String?
     }
+}
+
+extension ChatItem {
+    /// For headless snapshots.
+    public init(id: String, role: Role, text: String) {
+        self.init(id: id, role: role, text: text, date: nil)
+    }
+}
+
+/// A message sent from this Mac and the reply to it, kept until the server's transcript has both.
+/// Nothing you typed is ever dropped because a reload came back without it.
+struct LocalTurn {
+    /// Also the id of your bubble.
+    let id: String
+    let message: OutgoingMessage
+    /// Attached pictures on disk, shown in the bubble until the server has the turn.
+    let previews: [URL]
+    /// What was in the composer, for starting a new chat with it.
+    var draftText: String
+    var attachments: [ComposerAttachment] = []
+    /// The transcript rows that were there when it was sent; nil if history hadn't loaded.
+    var baseline: Set<String>?
+    /// The newest of those rows.
+    var anchor: String?
+    /// Makes a re-sent run land on the same run instead of starting a second one.
+    var key = "cohort-\(UUID().uuidString)"
+    var model: ModelChoice?
+    /// Bubbles still shown from here; nil once the transcript has them.
+    var user: ChatItem?
+    var reply: ChatItem?
+    /// Messages added while the agent worked.
+    var steers: [ChatItem] = []
+    /// The transcript row that is this message.
+    var userRow: String?
+    /// The server took it.
+    var accepted = false
+    /// The server said no, so it can't be in the transcript.
+    var refused = false
+    var finished = false
 }
 
 @Observable
@@ -64,25 +105,65 @@ public final class ConversationState {
     public private(set) var loadingEarlier = false
     public private(set) var isLoaded = false
     @ObservationIgnored private var serverMessages: [HermesMessage] = []
-    @ObservationIgnored private var sendTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var sendTask: Task<Void, Never>?
     @ObservationIgnored private var syncing = false
-    @ObservationIgnored private var runID: String?
+    @ObservationIgnored private var syncAgain = false
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    /// Messages from this Mac the transcript doesn't have yet, oldest first.
+    @ObservationIgnored private var turns: [LocalTurn] = []
+    /// Transcript rows already matched to a message sent from here.
+    @ObservationIgnored private var claimedRows: Set<String> = []
+    /// What Retry sends again.
+    @ObservationIgnored private var failedTurn: LocalTurn?
+    /// The run being followed, once the server has given it an id.
+    public private(set) var runID: String?
+    @ObservationIgnored private var stopRequested = false
+    @ObservationIgnored private var submitting = false
+    /// Approvals and questions the agent is waiting on.
+    public private(set) var prompts: [RunPrompt] = []
+    /// Prompts whose answer is on its way.
+    public private(set) var answering: Set<String> = []
+    public var promptError: String?
+    @ObservationIgnored private var answered: Set<String> = []
+    /// Following a server-side run, which can be steered (a streamed chat can't).
+    private var followingRun = false
+    /// A run Hermes lost track of. It holds this chat until it's acknowledged.
+    @ObservationIgnored private var unresolvedRun: (id: String, status: HermesClient.RunStatus)?
+    /// The server refused a message here: the chat belongs to another platform.
+    private var refusedByServer = false
+    /// The model picked for this chat, if any.
+    public private(set) var model: ModelChoice?
+    @ObservationIgnored private var attachChain: Task<Void, Never>?
     @ObservationIgnored private weak var app: AppModel?
     /// What the agent has streamed so far, before media is pulled out of it.
     @ObservationIgnored private var streamRaw: [String: String] = [:]
-    /// What the last send held, so Retry can put attachments back as well as text.
-    @ObservationIgnored private var lastSent: (text: String, attachments: [ComposerAttachment])?
+    /// Replies whose streamed text has a hole (events the server no longer had).
+    @ObservationIgnored private var gaps: Set<String> = []
     @ObservationIgnored private var errorClearTask: Task<Void, Never>?
 
     static let pageSize = 200
+    static let syncPageSize = 100
+    /// How often to ask a run for prompts its event stream may not carry.
+    static var promptPollInterval: Duration = .seconds(3)
 
     init(agent: AgentState, sessionID: String?, app: AppModel) {
         self.agent = agent
         self.sessionID = sessionID
         self.app = app
+        if let sessionID { model = app.chosenModel(agent, sessionID: sessionID) }
     }
 
     public var isBusy: Bool { phase == .sending }
+    /// Hermes won't take messages here from an API key: the chat started on another platform.
+    public var isReadOnly: Bool {
+        guard sessionID != nil else { return false }
+        return refusedByServer || agent.server?.accepts(messagesTo: session) == false
+    }
+    /// Nothing typed, attached or waiting here would be lost by starting another chat.
+    var isDisposable: Bool {
+        draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draftAttachments.isEmpty && attachmentsLoading == 0
+            && (sessionID != nil || turns.isEmpty)
+    }
     public var session: HermesSession? { agent.allSessions.first { $0.id == sessionID } }
     public var title: String {
         if let t = session?.title, !t.isEmpty { return t }
@@ -93,22 +174,40 @@ public final class ConversationState {
         return first.media.isEmpty ? "Chat" : "Photo"
     }
 
+    /// Load the newest page of history once. Whatever is being sent meanwhile stays on screen.
     public func loadIfNeeded() async {
-        guard !isLoaded, phase != .loading else { return }
-        guard let id = sessionID, agent.server?.canBrowseHistory == true else { isLoaded = true; return }
-        phase = .loading
+        if isLoaded { return }
+        if let loadTask { return await loadTask.value }
+        // Its own task: leaving the chat shouldn't turn a half-done load into an error.
+        let task = Task { await load() }
+        loadTask = task
+        await task.value
+        loadTask = nil
+    }
+
+    /// The chat came on screen.
+    func opened() async {
+        await loadIfNeeded()
+        if isLoaded { app?.markSeenIfDisplayed(self) }
+    }
+
+    private func load() async {
+        guard let id = sessionID else { isLoaded = true; return }
+        guard let server = agent.server else { return }   // not connected yet: try again when it is
+        guard server.canBrowseHistory else { isLoaded = true; return }
+        if phase == .idle { phase = .loading }
         do {
             let page = try await agent.client.messages(sessionID: id, limit: Self.pageSize)
             serverMessages = page.messages
             hasEarlier = page.hasEarlier
-            items = Self.items(from: serverMessages)
             isLoaded = true
-            phase = .idle
-            app?.markSeen(agent, sessionID: id)
+            rebuild()
+            if phase == .loading { phase = .idle }
+            app?.markSeenIfDisplayed(self)
         } catch let e as HermesError {
-            phase = .failed(e)
+            if phase == .loading { phase = .failed(e) }
         } catch {
-            phase = .failed(.decoding(error.localizedDescription))
+            if phase == .loading { phase = .failed(.decoding(error.localizedDescription)) }
         }
     }
 
@@ -116,6 +215,8 @@ public final class ConversationState {
     func markLoaded() { isLoaded = true }
 
     public func reload() async {
+        guard !isBusy else { return }
+        phase = .idle
         isLoaded = false
         await loadIfNeeded()
     }
@@ -127,32 +228,145 @@ public final class ConversationState {
         defer { loadingEarlier = false }
         guard let page = try? await agent.client.messages(sessionID: id, limit: Self.pageSize, offset: serverMessages.count) else { return }
         let known = Set(serverMessages.map(\.id))
-        serverMessages = page.messages.filter { !known.contains($0.id) } + serverMessages
+        let earlier = page.messages.filter { !known.contains($0.id) }
+        serverMessages = earlier + serverMessages
         hasEarlier = page.hasEarlier
-        items = Self.items(from: serverMessages)
+        // They were there all along: a message sent since can't be one of them.
+        for i in turns.indices { turns[i].baseline?.formUnion(earlier.map(\.id)) }
+        rebuild()
     }
 
     /// Pull in messages that arrived from elsewhere (Discord, a cron delivery, another device).
     /// New messages animate in; replacing our own optimistic bubbles does not.
     func sync() async {
-        guard isLoaded, !isBusy, !syncing, let id = sessionID else { return }
+        guard isLoaded, !isBusy, let id = sessionID, agent.server?.canBrowseHistory != false else { return }
+        // Something changed while a sync was already reading: look again when it's done.
+        if syncing { syncAgain = true; return }
         syncing = true
         defer { syncing = false }
-        guard let page = try? await agent.client.messages(sessionID: id, limit: 100), !isBusy else { return }
-        let known = Set(serverMessages.map(\.id))
-        let fresh = page.messages.filter { !known.contains($0.id) }
-        let hadLocal = items.contains(where: \.isLocal)
-        guard !fresh.isEmpty || hadLocal else { return }
-        serverMessages.append(contentsOf: fresh)
-        let rebuilt = Self.items(from: serverMessages)
-        if hadLocal {
+        repeat {
+            syncAgain = false
+            await syncOnce(id)
+        } while syncAgain && !isBusy
+    }
+
+    private func syncOnce(_ id: String) async {
+        var known = Set(serverMessages.map(\.id))
+        var fresh: [HermesMessage] = []
+        var offset = 0
+        var reachedKnown = false
+        var more = false
+        // One turn can add hundreds of rows (two per tool call), so page back to what we have.
+        for _ in 0..<30 {
+            guard let page = try? await agent.client.messages(sessionID: id, limit: Self.syncPageSize, offset: offset), !isBusy else { return }
+            let seen = Set(fresh.map(\.id))
+            let new = page.messages.filter { !known.contains($0.id) && !seen.contains($0.id) }
+            reachedKnown = page.messages.contains { known.contains($0.id) }
+            fresh = new + fresh
+            offset += page.messages.count
+            more = page.hasEarlier && !new.isEmpty
+            if reachedKnown || !more { break }
+        }
+        // "Load Earlier" may have run while we waited.
+        known = Set(serverMessages.map(\.id))
+        fresh.removeAll { known.contains($0.id) }
+        guard !fresh.isEmpty || !turns.isEmpty else { return }
+        if more && !reachedKnown {
+            // Too far behind to join up: show the newest rows, and the rest under Load Earlier.
+            serverMessages = fresh
+            hasEarlier = true
+        } else {
+            serverMessages.append(contentsOf: fresh)
+        }
+        if turns.isEmpty {
+            withAnimation(.spring(duration: 0.45, bounce: 0.25)) { rebuild() }
+        } else {
             var t = Transaction()
             t.disablesAnimations = true
-            withTransaction(t) { items = rebuilt }
-        } else {
-            withAnimation(.spring(duration: 0.45, bounce: 0.25)) { items = rebuilt }
+            withTransaction(t) { rebuild() }
         }
     }
+
+    // MARK: Transcript + local turns
+
+    /// Lay the transcript out again, with the bubbles it doesn't have yet in their places.
+    private func rebuild() {
+        for i in turns.indices {
+            // The live reply is edited in place while it streams.
+            if let id = turns[i].reply?.id, let live = items.last(where: { $0.id == id }) { turns[i].reply = live }
+        }
+        settleTurns()
+        let built = Self.items(from: serverMessages)
+        guard !turns.isEmpty else { items = built; return }
+        let rowIndex = Dictionary(serverMessages.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        func row(of item: ChatItem) -> Int { rowIndex[item.id] ?? serverMessages.count }
+        func firstItem(fromRow r: Int) -> Int { built.firstIndex { row(of: $0) >= r } ?? built.count }
+        var inserts: [Int: [ChatItem]] = [:]
+        for turn in turns {
+            let at: Int
+            if !turn.finished { at = built.count }
+            else if let u = turn.userRow.flatMap({ rowIndex[$0] }) { at = firstItem(fromRow: turnEnd(after: u)) }
+            else if let a = turn.anchor.flatMap({ rowIndex[$0] }) { at = firstItem(fromRow: a + 1) }
+            else { at = turn.baseline?.isEmpty == true ? 0 : built.count }
+            inserts[at, default: []] += [turn.user].compactMap { $0 } + turn.steers + [turn.reply].compactMap { $0 }
+        }
+        var out: [ChatItem] = []
+        for i in 0...built.count {
+            out += inserts[i] ?? []
+            if i < built.count { out.append(built[i]) }
+        }
+        items = out
+    }
+
+    /// The row after the last one of the turn that starts at row `u`.
+    private func turnEnd(after u: Int) -> Int {
+        serverMessages[(u + 1)...].firstIndex { $0.role == "user" && $0.isConversational && $0.display_kind != "steer" } ?? serverMessages.count
+    }
+
+    /// Let go of bubbles the transcript now has.
+    private func settleTurns() {
+        // Messages the server took get first pick, so an identical one that failed can't claim their row.
+        for i in turns.indices.sorted(by: { turns[$0].accepted && !turns[$1].accepted }) {
+            let turn = turns[i]
+            func isNew(_ m: HermesMessage) -> Bool { turn.baseline?.contains(m.id) != true && !claimedRows.contains(m.id) }
+            func matches(_ m: HermesMessage, _ raw: String) -> Bool { m.role == "user" && isNew(m) && Self.sameText(m, raw) }
+            if turn.user != nil, !turn.refused, turn.accepted || turn.baseline != nil {
+                let row = turn.baseline == nil ? serverMessages.last { matches($0, turn.message.text) }
+                                               : serverMessages.first { matches($0, turn.message.text) }
+                if let row {
+                    claimedRows.insert(row.id)
+                    turns[i].userRow = row.id
+                    turns[i].user = nil
+                }
+            }
+            for steer in turn.steers {
+                if let row = serverMessages.last(where: { matches($0, steer.text) }) {
+                    claimedRows.insert(row.id)
+                    turns[i].steers.removeAll { $0.id == steer.id }
+                }
+            }
+            if turn.finished, let reply = turns[i].reply, let u = turns[i].userRow.flatMap({ id in serverMessages.firstIndex { $0.id == id } }) {
+                let rows = serverMessages[(u + 1)..<turnEnd(after: u)].filter { $0.role == "assistant" }
+                let hasAnswer = rows.contains { ($0.tool_calls ?? []).isEmpty && $0.isConversational }
+                if hasAnswer || (reply.text.isEmpty && !rows.isEmpty) { turns[i].reply = nil }
+            }
+        }
+        turns.removeAll { $0.finished && $0.user == nil && $0.reply == nil && $0.steers.isEmpty }
+    }
+
+    /// Is this row the message `raw`? Compared without the framing and attachments Hermes adds, and
+    /// only as far as Hermes keeps it.
+    private static func sameText(_ m: HermesMessage, _ raw: String) -> Bool {
+        func plain(_ s: String) -> String {
+            String(MessageContent.extract(MessageWrapper.parse(s).body).text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(4_000))
+        }
+        let a = plain(m.text), b = plain(raw)
+        // A picture on its own has no text to compare.
+        if b.isEmpty { return a.isEmpty || a == "[screenshot]" || m.imageCount > 0 }
+        return a == b
+    }
+
+    private func turnIndex(_ id: String) -> Int? { turns.firstIndex { $0.id == id } }
 
     // MARK: Transcript → bubbles
 
@@ -226,40 +440,55 @@ public final class ConversationState {
     // MARK: Sending
 
     public var canSend: Bool {
-        agent.server != nil && attachmentsLoading == 0
+        agent.server != nil && attachmentsLoading == 0 && !isReadOnly
             && (!draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftAttachments.isEmpty)
     }
 
     public func send() {
-        guard canSend, !isBusy else { return }
+        if isBusy { return steer() }
+        guard canSend else { return }
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = draftAttachments
+        let message = Self.compose(text, attachments)
+        guard !message.isTooLong else {
+            showAttachmentError("This message is longer than the 64 KB of text Hermes accepts, and the rest would be cut off. Shorten it or remove a file.")
+            return
+        }
         draftText = ""
         draftAttachments = []
         attachmentError = nil
-        lastSent = (text, attachments)
-        send(Self.compose(text, attachments), previews: attachments.compactMap {
-            if case .image(_, let file, _) = $0.payload { file } else { nil }
-        })
+        start(newTurn(message, draftText: text, attachments: attachments))
     }
 
     /// Send `text` as the next turn. Where the server supports runs, the turn runs on the server
     /// independently of Cohort: switching chats, dropping the connection or quitting doesn't stop it.
     public func send(_ text: String) {
-        lastSent = nil
-        send(OutgoingMessage(text: text), previews: [])
+        start(newTurn(OutgoingMessage(text: text), draftText: text))
     }
 
-    /// `previews` are the attached pictures on disk, shown in the bubble until the server has the turn.
-    func send(_ message: OutgoingMessage, previews: [URL]) {
-        guard !isBusy, let server = agent.server, !message.isEmpty else { return }
-        var item = ChatItem(id: UUID().uuidString, role: .user, text: "", date: .now, isLocal: true)
-        let content = MessageContent.extract(message.text)
+    private func newTurn(_ message: OutgoingMessage, draftText: String, attachments: [ComposerAttachment] = []) -> LocalTurn {
+        LocalTurn(id: UUID().uuidString, message: message, previews: attachments.compactMap {
+            if case .image(_, let file, _) = $0.payload { file } else { nil }
+        }, draftText: draftText, attachments: attachments)
+    }
+
+    private func start(_ new: LocalTurn) {
+        guard !isBusy, let server = agent.server, !new.message.isEmpty else { return }
+        var turn = new
+        var item = ChatItem(id: turn.id, role: .user, text: "", date: .now, isLocal: true)
+        let content = MessageContent.extract(turn.message.text)
         item.text = content.text
-        item.media = previews.map(MediaRef.image) + content.media
-        withAnimation(.spring(duration: 0.4, bounce: 0.2)) { items.append(item) }
+        item.media = turn.previews.map(MediaRef.image) + content.media
+        turn.user = item
+        turn.baseline = isLoaded ? Set(serverMessages.map(\.id)) : nil
+        turn.anchor = serverMessages.last?.id
+        turn.model = model
+        turns.append(turn)
+        failedTurn = nil
+        stopRequested = false
+        withAnimation(.spring(duration: 0.4, bounce: 0.2)) { rebuild() }
         phase = .sending
-        sendTask = Task { await run(message: message, server: server) }
+        sendTask = Task { await run(turn.id, message: turn.message, server: server) }
     }
 
     /// Documents first (models answer long-context questions better with the question last), then
@@ -281,15 +510,25 @@ public final class ConversationState {
 
     static let maxImages = 10
 
-    /// Characters of text a new document may still use.
+    /// Characters of text a new document may still use, leaving room to type.
     var textBudget: Int {
-        OutgoingMessage.maxTextLength - 4_000 - draftAttachments.reduce(0) { $0 + $1.textLength }
+        OutgoingMessage.maxTextLength - max(4_000, OutgoingMessage.length(draftText) + 1_000)
+            - draftAttachments.reduce(0) { $0 + $1.textLength }
+    }
+
+    /// One file at a time, so each sees how much room the one before it left.
+    private func enqueue(_ work: @escaping () async -> Void) {
+        let previous = attachChain
+        attachChain = Task {
+            await previous?.value
+            await work()
+        }
     }
 
     public func attach(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         attachmentsLoading += urls.count
-        Task {
+        enqueue { [self] in
             for url in urls {
                 let budget = textBudget
                 let result = await Task.detached(priority: .userInitiated) {
@@ -303,7 +542,7 @@ public final class ConversationState {
 
     public func attach(imageData data: Data, name: String) {
         attachmentsLoading += 1
-        Task {
+        enqueue { [self] in
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try AttachmentLoader.load(imageData: data, name: name) }
             }.value
@@ -348,7 +587,7 @@ public final class ConversationState {
         return true
     }
 
-        public func removeAttachment(_ id: ComposerAttachment.ID) {
+    public func removeAttachment(_ id: ComposerAttachment.ID) {
         withAnimation(.snappy(duration: 0.2)) { draftAttachments.removeAll { $0.id == id } }
     }
 
@@ -384,53 +623,220 @@ public final class ConversationState {
     }
 
     /// Pick up a run this chat started before Cohort quit (or before the connection dropped).
-    func resume(_ pending: PendingRun) {
-        guard !isBusy else { return }
+    /// False if the chat is busy with something else.
+    func resume(_ pending: PendingRun) -> Bool {
+        guard !isBusy else { return false }
+        phase = .sending
+        stopRequested = false
         sendTask = Task {
             await loadIfNeeded()
-            guard !isBusy else { return }
-            phase = .sending
-            // Finished while Cohort was closed: the reply is already in the transcript.
-            if let status = try? await agent.client.runStatus(pending.runID), status.isActive {
-            } else {
-                phase = .idle
-                app?.runEnded(pending.runID)
-                if let app { await app.turnFinished(self) }
-                return
+            do {
+                let status = try await agent.client.runStatus(pending.runID)
+                if !status.isActive, !status.isUnknown {
+                    // Finished while Cohort was closed: the reply is already in the transcript.
+                    phase = .idle
+                    app?.runEnded(pending.runID)
+                    await app?.turnFinished(self)
+                    return
+                }
+            } catch {
+                // Can't tell yet. Following it keeps asking until the server answers.
             }
             let shown = MessageContent.extract(pending.userText)
-            if !items.contains(where: { $0.role == .user && $0.text == shown.text }) {
-                var item = ChatItem(id: UUID().uuidString, role: .user, text: shown.text, date: pending.startedAt, isLocal: true)
-                item.media = shown.media
-                items.append(item)
-            }
+            var turn = newTurn(OutgoingMessage(text: pending.userText), draftText: pending.userText)
+            var item = ChatItem(id: turn.id, role: .user, text: shown.text, date: pending.startedAt, isLocal: true)
+            item.media = shown.media
+            turn.user = item
+            turn.accepted = true
             let replyID = UUID().uuidString
-            items.append(ChatItem(id: replyID, role: .assistant, text: "", date: .now, isStreaming: true, isLocal: true))
+            turn.reply = ChatItem(id: replyID, role: .assistant, text: "", date: .now, isStreaming: true, isLocal: true)
+            turns.append(turn)
+            rebuild()
             runID = pending.runID
-            await finishTurn(replyID: replyID) {
+            await finishTurn(turn.id, replyID: replyID) {
                 try await self.follow(runID: pending.runID, replyID: replyID)
+            }
+        }
+        return true
+    }
+
+    // MARK: Retry
+
+    /// Retry would send something again (rather than there only being history to reload).
+    public var canRetry: Bool {
+        if case .failed(.readOnlyChat) = phase { return false }
+        if case .failed = phase { return failedTurn != nil }
+        return false
+    }
+
+    /// Send the message that failed again, exactly as it was. The composer isn't touched.
+    public func retry() {
+        guard canRetry, let turn = failedTurn else { return }
+        resend(turn)
+    }
+
+    /// Send one undelivered message again.
+    public func retry(_ itemID: String) {
+        guard let i = turnIndex(itemID) else { return }
+        resend(turns[i])
+    }
+
+    private func resend(_ old: LocalTurn) {
+        guard !isBusy, !isReadOnly, agent.server != nil else { return }
+        var turn = newTurn(old.message, draftText: old.draftText, attachments: old.attachments)
+        // The server may have taken it without us hearing back: the same key can't start it twice.
+        if !old.accepted && !old.refused && old.model == model { turn.key = old.key }
+        // A message that did get through stays, with whatever reply it got.
+        if let i = turnIndex(old.id), turns[i].userRow == nil { turns.remove(at: i) }
+        start(turn)
+    }
+
+    /// Take what's waiting in `other`'s composer, or the message it couldn't send.
+    func takeOver(from other: ConversationState) {
+        if let i = other.turns.lastIndex(where: { $0.refused && $0.user != nil }) {
+            let turn = other.turns[i]
+            giveBack(turn.draftText)
+            draftAttachments += turn.attachments
+            other.discard(turn.id)
+        }
+        if !other.draftText.isEmpty { giveBack(other.draftText) }
+        draftAttachments += other.draftAttachments
+        other.draftText = ""
+        other.draftAttachments = []
+    }
+
+    /// Give up on an undelivered message.
+    public func discard(_ itemID: String) {
+        guard let i = turnIndex(itemID), turns[i].finished else { return }
+        turns.remove(at: i)
+        if failedTurn?.id == itemID {
+            failedTurn = nil
+            if case .failed = phase { phase = .idle }
+        }
+        withAnimation(.smooth) { rebuild() }
+    }
+
+    public func stop() {
+        guard isBusy else { return }
+        stopRequested = true
+        activity = "Stopping…"
+        if let runID { Task { [client = agent.client] in await client.stopRun(runID) } }
+        // Mid-submit there's no run id to stop yet, and the server may already have the message:
+        // let the submit finish, then stop that run.
+        if !submitting { sendTask?.cancel() }
+    }
+
+    // MARK: While the agent works
+
+    /// The agent is mid-run and takes extra guidance.
+    public var canSteer: Bool { isBusy && followingRun && runID != nil && agent.server?.canSteer == true }
+
+    /// Add what's typed to the turn in progress.
+    public func steer() {
+        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canSteer, let runID, !text.isEmpty, draftAttachments.isEmpty else { return }
+        draftText = ""
+        Task {
+            do {
+                try await agent.client.steer(runID, text: text)
+                guard let i = turns.lastIndex(where: { !$0.finished }) else { return }
+                turns[i].steers.append(ChatItem(id: UUID().uuidString, role: .user, text: text, date: .now, isLocal: true))
+                withAnimation(.spring(duration: 0.4, bounce: 0.2)) { rebuild() }
+            } catch {
+                giveBack(text)
+                showAttachmentError("\(agent.displayName) can’t take more instructions right now. Send this when the reply is done.")
             }
         }
     }
 
-    public func retry() {
-        guard case .failed = phase, let last = items.last(where: { $0.role == .user }) else { return }
-        if items.last?.role == .assistant, items.last?.text.isEmpty == true { items.removeLast() }
-        items.removeAll { $0.id == last.id }
-        draftText = lastSent?.text ?? last.text
-        draftAttachments = lastSent?.attachments ?? []
-        phase = .idle
-        send()
+    /// Put text back in the composer, before anything typed since.
+    private func giveBack(_ text: String) {
+        draftText = draftText.isEmpty ? text : text + "\n\n" + draftText
     }
 
-    public func stop() {
-        sendTask?.cancel()
-        if let runID { Task { [client = agent.client] in await client.stopRun(runID) } }
+    /// Answer a prompt: an approval choice, or what you'd say to the question ("" skips it).
+    public func answer(_ prompt: RunPrompt, with value: String) {
+        guard let runID, !answering.contains(prompt.id) else { return }
+        answering.insert(prompt.id)
+        promptError = nil
+        Task {
+            defer { answering.remove(prompt.id) }
+            do {
+                switch prompt.kind {
+                case .approval: try await agent.client.respond(toApproval: prompt, runID: runID, choice: value)
+                case .clarify: try await agent.client.respond(toQuestion: prompt, runID: runID, answer: value)
+                }
+                answered.insert(prompt.id)
+                removePrompt(prompt.id)
+            } catch HermesError.server(409, _, _) {
+                answered.insert(prompt.id)
+                removePrompt(prompt.id)
+                promptError = "That was already answered, or it expired."
+            } catch let e as HermesError {
+                promptError = e.fullMessage
+            } catch {
+                promptError = error.localizedDescription
+            }
+        }
     }
 
-    private func run(message: OutgoingMessage, server: ServerInfo) async {
+    private func addPrompt(_ prompt: RunPrompt) {
+        guard !answered.contains(prompt.id), !prompts.contains(where: { $0.id == prompt.id }) else { return }
+        withAnimation(.smooth) { prompts.append(prompt) }
+        app?.promptAppeared(self, prompt)
+    }
+
+    private func removePrompt(_ id: String?) {
+        withAnimation(.smooth) { prompts.removeAll { id == nil || $0.id == id } }
+    }
+
+    /// Hermes lost track of a run and is holding this chat. Acknowledge that so messages flow again.
+    public func continueAfterUnknownRun() async {
+        do {
+            try await acknowledgeUnknownRun()
+            if case .failed(.runUnknown) = phase { phase = .idle }
+            await sync()
+        } catch let e as HermesError {
+            phase = .failed(e)
+        } catch {
+            phase = .failed(.decoding(error.localizedDescription))
+        }
+    }
+
+    private func acknowledgeUnknownRun() async throws {
+        guard let lost = unresolvedRun else { return }
+        do {
+            try await agent.client.resolveUnknownRun(lost.status, runID: lost.id)
+        } catch HermesError.server(409, _, _) {
+            // Someone else acknowledged it first.
+        }
+        unresolvedRun = nil
+        app?.runEnded(lost.id)
+    }
+
+    // MARK: Model
+
+    /// Use `choice` in this chat from the next message on.
+    public func setModel(_ choice: ModelChoice) {
+        let old = model
+        model = choice
+        guard let id = sessionID else { return }   // applied when the chat is created
+        Task {
+            do {
+                try await agent.client.setModel(choice, sessionID: id)
+                app?.saveModel(choice, agent, sessionID: id)
+            } catch {
+                model = old
+                showAttachmentError("Couldn’t change the model. \((error as? HermesError)?.fullMessage ?? error.localizedDescription)")
+            }
+        }
+    }
+
+    private func run(_ turnID: String, message: OutgoingMessage, server: ServerInfo) async {
         let replyID = UUID().uuidString
-        await finishTurn(replyID: replyID) {
+        await finishTurn(turnID, replyID: replyID) {
+            // Sending is a decision to carry on, and Hermes would hold this message otherwise.
+            try await self.acknowledgeUnknownRun()
             if self.sessionID == nil {
                 if server.canBrowseHistory {
                     let created = try await self.agent.client.createSession(title: nil)
@@ -440,33 +846,56 @@ public final class ConversationState {
                 }
                 self.isLoaded = true
                 self.app?.draftBecameSession(self, id: self.sessionID!)
+                if let model = self.model, server.canPickModel {
+                    try await self.agent.client.setModel(model, sessionID: self.sessionID!)
+                    self.app?.saveModel(model, self.agent, sessionID: self.sessionID!)
+                }
             }
+            if self.stopRequested { throw HermesError.cancelled }
             let sessionID = self.sessionID!
             withAnimation(.spring(duration: 0.4, bounce: 0.2)) {
-                self.items.append(ChatItem(id: replyID, role: .assistant, text: "", date: .now, isStreaming: true, isLocal: true))
+                if let i = self.turnIndex(turnID) {
+                    self.turns[i].reply = ChatItem(id: replyID, role: .assistant, text: "", date: .now, isStreaming: true, isLocal: true)
+                }
+                self.rebuild()
             }
             // /v1/runs takes a plain string; pictures need the session chat route, which accepts image parts.
             if server.supportsRuns, !message.hasImages, self.app?.appearance.backgroundReplies ?? true {
-                let run = try await self.submit(message.text, sessionID: sessionID)
+                let i = self.turnIndex(turnID)
+                let key = i.map { self.turns[$0].key } ?? "cohort-\(UUID().uuidString)"
+                let run = try await self.submit(message.text, sessionID: sessionID, key: key, model: i.flatMap { self.turns[$0].model })
+                self.markAccepted(turnID)
                 self.runID = run
                 self.app?.runStarted(PendingRun(agentID: self.agent.id, sessionID: sessionID, runID: run,
                                                 userText: message.text, startedAt: .now))
+                if self.stopRequested {
+                    await self.agent.client.stopRun(run)
+                    throw HermesError.cancelled
+                }
                 try await self.follow(runID: run, replyID: replyID)
             } else {
                 for try await event in self.agent.client.streamChat(sessionID: sessionID, message: message, server: server) {
+                    self.markAccepted(turnID)
                     self.apply(event, to: replyID)
                 }
+                // A cancelled task just ends the stream.
+                try Task.checkCancellation()
             }
         }
     }
 
+    private func markAccepted(_ turnID: String) {
+        if let i = turnIndex(turnID) { turns[i].accepted = true }
+    }
+
     /// Submit a run; a dropped connection retries with the same idempotency key, so it can't start twice.
-    private func submit(_ text: String, sessionID: String) async throws -> String {
-        let key = "cohort-\(UUID().uuidString)"
+    private func submit(_ text: String, sessionID: String, key: String, model: ModelChoice?) async throws -> String {
+        submitting = true
+        defer { submitting = false }
         var attempt = 0
         while true {
             do {
-                let status = try await agent.client.submitRun(sessionID: sessionID, message: text, idempotencyKey: key)
+                let status = try await agent.client.submitRun(sessionID: sessionID, message: text, idempotencyKey: key, model: model)
                 guard let id = status.run_id else { throw HermesError.decoding("The server didn’t return a run id.") }
                 return id
             } catch let e as HermesError where e.isTransient && attempt < 3 {
@@ -479,10 +908,24 @@ public final class ConversationState {
     /// Stream a run's events into the reply. If the stream drops, check on the run and pick the
     /// stream up again from the last event seen, until the run finishes.
     private func follow(runID: String, replyID: String) async throws {
+        followingRun = true
+        // Some servers only list a question on the run itself, not in its events.
+        let poller = agent.server?.canResolveUnknownRuns != true ? nil : Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.promptPollInterval)
+                guard !Task.isCancelled, let status = try? await agent.client.runStatus(runID), !Task.isCancelled else { continue }
+                showPrompts(of: status)
+            }
+        }
+        defer {
+            poller?.cancel()
+            followingRun = false
+            prompts = []
+        }
         var lastSeq = -1
         var failures = 0
+        var missing = 0
         while true {
-            var streamError: Error?
             do {
                 for try await event in agent.client.runEvents(runID, after: lastSeq) {
                     if case .checkpoint(let seq) = event { lastSeq = seq; failures = 0; continue }
@@ -490,26 +933,26 @@ public final class ConversationState {
                     if event == .completed { return }
                 }
             } catch let e as HermesError {
-                if case .runFailed = e { throw e }
-                if case .cancelled = e { throw e }
-                streamError = e
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                streamError = error
+                switch e {
+                // The run's own ending, as told by its events.
+                case .runFailed, .interrupted, .cancelled: throw e
+                default: break   // the connection's problem: ask about the run instead
+                }
             }
             try Task.checkCancellation()
             // The stream closed without the run finishing. Ask the server where the run is.
-            if let status = try? await agent.client.runStatus(runID) {
-                if !status.isActive {
-                    if status.status == "completed" {
-                        if (streamRaw[replyID] ?? "").isEmpty, let output = status.output { apply(.final(output), to: replyID) }
-                        return
-                    }
-                    throw HermesError.runFailed(status.error ?? "The run \(status.status) on the server.")
-                }
-                if streamError == nil { failures = 0 }
-            } else {
+            do {
+                let status = try await agent.client.runStatus(runID)
+                missing = 0
+                if failures > 0 { activity = nil }
+                failures = 0
+                if try isDone(status, runID: runID, replyID: replyID) { return }
+                showPrompts(of: status)
+            } catch HermesError.runLost {
+                // Once could be a server still starting up. Twice, and it isn't coming back.
+                missing += 1
+                if missing >= 2 { throw HermesError.runLost }
+            } catch let e as HermesError where e.isTransient {
                 failures += 1
                 activity = "Reconnecting…"
             }
@@ -517,31 +960,67 @@ public final class ConversationState {
         }
     }
 
+    private func showPrompts(of status: HermesClient.RunStatus) {
+        guard let pending = status.pending_controls else { return }
+        for gone in prompts where !pending.contains(where: { $0.id == gone.id }) && !answering.contains(gone.id) { removePrompt(gone.id) }
+        for prompt in pending { addPrompt(prompt) }
+    }
+
+    /// Has the run ended well? Throws how it ended if not.
+    private func isDone(_ status: HermesClient.RunStatus, runID: String, replyID: String) throws -> Bool {
+        if status.isActive { return false }
+        if status.isUnknown {
+            unresolvedRun = (runID, status)
+            throw HermesError.runUnknown
+        }
+        if let steer = status.pending_steer, !steer.isEmpty { apply(.undeliveredSteer(steer), to: replyID) }
+        switch status.status {
+        case "completed":
+            if let output = status.output { apply(.final(output), to: replyID) }
+            return true
+        case "interrupted": throw HermesError.interrupted(status.error)
+        case "cancelled": throw stopRequested ? HermesError.cancelled : HermesError.runFailed("The run was stopped on the server.")
+        default: throw HermesError.runFailed(status.error ?? "The run \(status.status) on the server.")
+        }
+    }
+
     /// Shared ending for a turn, however it was started: settle the reply, then let the app
     /// refresh previews and forget the run.
-    private func finishTurn(replyID: String, _ body: () async throws -> Void) async {
+    private func finishTurn(_ turnID: String, replyID: String, _ body: () async throws -> Void) async {
         app?.turnStarted(self)
+        var failure: HermesError?
         do {
             try await body()
-            finishReply(replyID)
-            phase = .idle
-        } catch HermesError.cancelled {
-            finishReply(replyID)
-            phase = .idle
-        } catch is CancellationError {
-            finishReply(replyID)
-            phase = .idle
         } catch let e as HermesError {
-            finishReply(replyID)
-            phase = .failed(e)
+            failure = e
+        } catch is CancellationError {
+            failure = .cancelled
         } catch {
-            finishReply(replyID)
-            phase = .failed(.decoding(error.localizedDescription))
+            failure = .decoding(error.localizedDescription)
         }
+        finishReply(replyID, turnID: turnID)
+        if failure == .readOnlyChat { refusedByServer = true }
+        if let i = turnIndex(turnID) {
+            turns[i].finished = true
+            // Streamed chats open the stream first and refuse inside it.
+            if failure == .readOnlyChat { turns[i].accepted = false }
+            if let failure, !turns[i].accepted {
+                // A clear answer from the server means it isn't there; a dropped connection means it might be.
+                turns[i].refused = !failure.isTransient && failure != .cancelled
+                turns[i].user?.failure = failure
+            }
+            if failure != nil, failure != .cancelled { failedTurn = turns[i] }
+        }
+        phase = failure.flatMap { $0 == .cancelled ? nil : .failed($0) } ?? .idle
         activity = nil
-        if let runID { app?.runEnded(runID) }
+        prompts = []
+        // Keep a run we only lost touch with, so the next connection or launch can ask about it again.
+        let keepRun: Bool = switch failure { case .runUnknown, .unauthorized: true; default: false }
+        if let runID, !keepRun { app?.runEnded(runID) }
+        if let runID, keepRun { app?.runParked(runID) }
         runID = nil
-        if let app { await app.turnFinished(self) }
+        rebuild()
+        await app?.turnFinished(self, replied: failure == nil)
     }
 
     private func apply(_ event: ChatStreamEvent, to replyID: String) {
@@ -556,7 +1035,7 @@ public final class ConversationState {
             setStreamText(raw + (raw.isEmpty ? "" : "\n\n") + c, at: i, id: replyID)
         case .final(let content):
             captureMedia(streamed: streamRaw[replyID] ?? "", final: content)
-            if (streamRaw[replyID] ?? "").isEmpty { setStreamText(content, at: i, id: replyID) }
+            if (streamRaw[replyID] ?? "").isEmpty || gaps.contains(replyID) { setStreamText(content, at: i, id: replyID) }
         case .reasoning: activity = "Thinking…"
         case .toolStarted(let name, let preview):
             items[i].tools.append(.init(id: UUID().uuidString, name: name, running: true, arguments: preview))
@@ -567,8 +1046,13 @@ public final class ConversationState {
                 items[i].tools[t].failed = failed
             }
             activity = "Thinking…"
-        case .approvalRequested(let what):
-            activity = "Waiting for approval on the server: \(what)"
+        case .prompt(let prompt): addPrompt(prompt)
+        case .promptSettled(let id): removePrompt(id)
+        case .truncated: gaps.insert(replyID)
+        case .queued(let message): activity = message.isEmpty ? "Hermes is restarting. Your message is saved." : message
+        case .undeliveredSteer(let text):
+            if let t = turns.firstIndex(where: { $0.reply?.id == replyID }) { turns[t].steers.removeAll { text.contains($0.text) } }
+            giveBack(text)
         case .checkpoint, .completed: break
         }
     }
@@ -598,12 +1082,19 @@ public final class ConversationState {
         }
     }
 
-    private func finishReply(_ replyID: String) {
+    private func finishReply(_ replyID: String, turnID: String) {
         streamRaw[replyID] = nil
+        gaps.remove(replyID)
         guard let i = items.lastIndex(where: { $0.id == replyID }) else { return }
         items[i].isStreaming = false
         for t in items[i].tools.indices { items[i].tools[t].running = false }
-        if items[i].text.isEmpty && items[i].tools.isEmpty { items.remove(at: i) }
+        let turn = turnIndex(turnID)
+        if items[i].text.isEmpty && items[i].tools.isEmpty && items[i].media.isEmpty {
+            items.remove(at: i)
+            if let turn { turns[turn].reply = nil }
+        } else if let turn {
+            turns[turn].reply = items[i]
+        }
     }
 
     static func toolLabel(_ raw: String) -> String {

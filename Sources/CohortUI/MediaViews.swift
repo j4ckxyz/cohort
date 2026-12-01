@@ -23,6 +23,13 @@ struct MediaView: View {
     @Environment(AppModel.self) private var model
     let ref: MediaRef
     let agent: AgentState
+    /// Clicked to load this one from the web.
+    @State private var load = false
+
+    /// Only what's on this Mac or in the message itself shows without asking the web for it.
+    private func loads(_ url: URL) -> Bool {
+        load || model.appearance.loadWebMedia || url.scheme != "http" && url.scheme != "https"
+    }
 
     /// "my-server" for my-server.tailnet.ts.net, the address itself for an IP.
     static func shortHost(_ url: URL) -> String {
@@ -34,13 +41,15 @@ struct MediaView: View {
     var body: some View {
         switch ref {
         case .image(let url):
-            if model.appearance.loadWebMedia || url.scheme != "http" && url.scheme != "https" {
-                InlineImage(url: url)
-            }
+            if loads(url) { InlineImage(url: url) } else { WebMediaChip(url: url, kind: .image) { load = true } }
         case .video(let url):
-            if model.appearance.loadWebMedia { InlineVideo(url: url) }
+            if loads(url) { InlineVideo(url: url) } else { WebMediaChip(url: url, kind: .video) { load = true } }
         case .youtube(let id):
-            if model.appearance.loadWebMedia { YouTubeCard(id: id) }
+            if load || model.appearance.loadWebMedia {
+                YouTubeCard(id: id)
+            } else if let url = URL(string: "https://www.youtube.com/watch?v=\(id)") {
+                WebMediaChip(url: url, kind: .video) { load = true }
+            }
         case .serverFile(let path, let kind):
             let host = agent.account.endpoint.displayHost
             if let local = model.media.capturedFile(path: path, host: host) {
@@ -50,6 +59,41 @@ struct MediaView: View {
             }
         case .attachedFile(let name, let kind):
             ServerFileChip(path: model.shown(name), kind: kind, host: "", sentFromCohort: true)
+        }
+    }
+}
+
+/// Stands in for a picture or video from the web until you ask for it, so that showing a message
+/// contacts nobody.
+private struct WebMediaChip: View {
+    enum Kind { case image, video }
+    @Environment(AppModel.self) private var model
+    let url: URL
+    let kind: Kind
+    let load: () -> Void
+
+    var body: some View {
+        Button(action: load) {
+            HStack(spacing: 10) {
+                Image(systemName: kind == .image ? "photo" : "play.rectangle").font(.title3).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(kind == .image ? "Load Image" : "Load Video").fontWeight(.medium)
+                    Text(model.shown(url.host() ?? "From the web")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.fill.tertiary, in: .rect(cornerRadius: 12, style: .continuous))
+            .contentShape(.rect(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .help("Load from \(model.shown(url.absoluteString))")
+        .contextMenu {
+            Button("Open in Browser") { NSWorkspace.shared.open(url) }
+            Button("Copy Address") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(url.absoluteString, forType: .string)
+            }
         }
     }
 }

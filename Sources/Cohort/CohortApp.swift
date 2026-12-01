@@ -11,6 +11,7 @@ struct CohortApp: App {
         let updater = Updater()
         let model = AppModel.live()
         model.updater = updater
+        model.notifier = SystemNotifier { [weak model] in model?.selection = $0 }
         self.updater = updater
         _model = State(initialValue: model)
     }

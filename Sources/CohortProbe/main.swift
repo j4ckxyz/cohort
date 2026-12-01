@@ -80,7 +80,7 @@ do {
 
     if showConversations, info.canBrowseHistory {
         let start = Date()
-        let (all, active) = try await client.listConversations(probing: HermesClient.conversationalSources)
+        let (all, active, _) = try await client.listConversations(probing: HermesClient.conversationalSources)
         let convs = all.filter(SessionClassifier.isUserFacing).sorted { ($0.activityDate ?? .distantPast) > ($1.activityDate ?? .distantPast) }
         print(String(format: "✓ %d sessions fetched, %d conversations, active sources %@ (%.1fs)", all.count, convs.count,
                      active.sorted().joined(separator: ",") as NSString, Date().timeIntervalSince(start)))

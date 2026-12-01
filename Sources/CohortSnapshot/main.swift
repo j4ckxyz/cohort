@@ -163,6 +163,7 @@ func run() async {
         let a = await mockModel()
         let chief = a.agents[0]
         a.expandedAgents = [chief.id]
+        a.appearance.showLinkIcons = true
         print("  chief conversations: " + chief.conversations.map { "\($0.source ?? "?")" }.joined(separator: ","))
 
         CohortDebug.expandToolDetails = true
@@ -302,6 +303,11 @@ func run() async {
         // Media: attachments, agent MEDIA tags, YouTube, web images and video, timeline notices.
         let md = await mockModel()
         md.selection = .session(agent: md.agents[0].id, id: "20261126_190000_md01")
+        await render("23-media-off", RootView(), model: md, size: CGSize(width: 1180, height: 1300)) { m in
+            await m.conversation(for: m.selection)?.loadIfNeeded()
+        }
+        md.appearance.loadWebMedia = true
+        md.appearance.showLinkIcons = true
         await render("24-media-chat", RootView(), model: md, size: CGSize(width: 1180, height: 2300)) { m in
             await m.conversation(for: m.selection)?.loadIfNeeded()
             try? await Task.sleep(for: .seconds(1))
@@ -389,6 +395,7 @@ func run() async {
         }
         CohortDebug.scrollToTop = true
         let top = await mockModel()
+        top.appearance.loadWebMedia = true
         top.selection = .session(agent: top.agents[0].id, id: "20261126_190000_md01")
         await render("26b-media-top-playing", RootView(), model: top, size: CGSize(width: 1180, height: 1100)) { m in
             await m.conversation(for: m.selection)?.loadIfNeeded()
@@ -396,6 +403,82 @@ func run() async {
         }
         CohortDebug.scrollToTop = false
         CohortDebug.autoplayMedia = false
+    }
+
+    // Prompts, read-only chats, undelivered messages and Markdown.
+    if let mockURL, only == nil || only!.contains(where: { $0.hasPrefix("5") }) {
+        func set(_ settings: [String: Any]) async {
+            var r = URLRequest(url: URL(string: mockURL + "/_mock/set")!)
+            r.httpMethod = "POST"
+            r.httpBody = try? JSONSerialization.data(withJSONObject: settings)
+            _ = try? await URLSession.shared.data(for: r)
+        }
+        func chat(_ session: String) async -> (AppModel, ConversationState) {
+            let m = freshModel()
+            let agent = m.addAgentUnverified(endpoint: try! HermesEndpoint.parse(mockURL), apiKey: "mock-default-key-0001", name: "Chief of Staff")
+            await m.connect(agent)
+            m.expandedAgents = [agent.id]
+            m.selection = .session(agent: agent.id, id: session)
+            let c = m.conversation(for: m.selection)!
+            await c.loadIfNeeded()
+            return (m, c)
+        }
+        let own = "20261126_181502_a1b2"
+        for (name, key) in [("50-approval", "approval"), ("51-question", "clarify")] {
+            await set([key: true, "enforce_origin": true])
+            let (m, c) = await chat(own)
+            c.draftText = "Clean up the build folder"
+            c.send()
+            for _ in 0..<200 where c.prompts.isEmpty { try? await Task.sleep(for: .milliseconds(50)) }
+            c.draftText = "Keep the logs, though"
+            await render(name, RootView(), model: m, size: mainSize, dark: key == "clarify")
+            c.stop()
+            for _ in 0..<100 where c.isBusy { try? await Task.sleep(for: .milliseconds(50)) }
+            await set([key: false, "enforce_origin": false])
+        }
+        await set(["enforce_origin": true])
+        let (ro, _) = await chat("20261126_074500_dd01")
+        await render("52-read-only", RootView(), model: ro, size: mainSize)
+        await set(["enforce_origin": false, "reject_runs": 1])
+        let (nd, failed) = await chat("20261126_093011_c3d4")
+        failed.draftText = "Add two pints of milk, please"
+        failed.send()
+        for _ in 0..<200 where failed.isBusy { try? await Task.sleep(for: .milliseconds(50)) }
+        await render("53-not-delivered", RootView(), model: nd, size: mainSize)
+        let (md, formatted) = await chat("20261126_074500_dd01")
+        formatted.items = [ChatItem(id: "q", role: .user, text: "Compare them, and show me the script"), ChatItem(id: "a", role: .assistant, text: """
+        Here's how they **compare**:
+
+        | Break | Height | Wind | Notes |
+        |:------|-------:|:----:|:------|
+        | Pier | 3–4 ft | offshore | Best at **7am** |
+        | North jetty | 2 ft | cross | `flat` by noon |
+
+        And the script:
+
+        ```python
+        # Fetch today's forecast
+        import json, urllib.request
+
+        def forecast(spot: str, days=3):
+            url = f"https://api.example.com/{spot}?days={days}"
+            with urllib.request.urlopen(url) as r:
+                return json.load(r) or None
+        ```
+
+        - Run it with `python3 surf.py`
+        """)]
+        await render("54-markdown", RootView(), model: md, size: mainSize) { _ in }
+        await render("54-markdown-dark", RootView(), model: md, size: mainSize, dark: true) { _ in }
+        let (rt, _) = await chat(own)
+        await render("55-routine-editor", RoutineEditorPreview(agent: rt.agents[0]), model: rt, size: CGSize(width: 480, height: 620))
+        rt.selection = .routines(agent: rt.agents[0].id, job: rt.agents[0].jobs.first?.id)
+        await render("56-routine-detail", RootView(), model: rt, size: mainSize)
+        rt.showInspector = true
+        await render("57-inspector", RootView(), model: rt, size: CGSize(width: 1180, height: 1300)) { m in
+            m.selection = .session(agent: m.agents[0].id, id: own)
+            try? await Task.sleep(for: .seconds(1))
+        }
     }
 
     if let legacyURL {

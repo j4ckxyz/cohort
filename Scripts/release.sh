@@ -17,8 +17,7 @@ git fetch --quiet origin main --tags
 [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || { echo "main isn't in sync with origin/main." >&2; exit 1; }
 ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || { echo "$TAG already exists." >&2; exit 1; }
 
-parts=(${(s:.:)${VERSION%%-*}})
-BUILD=$(( parts[1] * 1000000 + parts[2] * 1000 + parts[3] ))
+BUILD=$(Scripts/build-number.sh "$VERSION")
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $BUILD" Resources/Info.plist
 
 git commit --quiet -am "Release $TAG"

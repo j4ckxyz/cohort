@@ -123,6 +123,11 @@ struct ConversationView: View {
     @Bindable var conversation: ConversationState
     @FocusState private var composerFocused: Bool
     @State private var dropTargeted = false
+    /// Following the newest message. Off as soon as you scroll up to read back.
+    @State private var atBottom = true
+    /// You're scrolling right now.
+    @State private var scrolling = false
+    private var following: Bool { atBottom && !scrolling }
 
     var body: some View {
         let agent = conversation.agent
@@ -151,7 +156,7 @@ struct ConversationView: View {
                             Text(header).font(.caption).foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity).padding(.vertical, 6)
                         }
-                        MessageRow(item: item, agent: agent)
+                        MessageRow(item: item, agent: agent, conversation: conversation)
                             .transition(.asymmetric(
                                 insertion: .scale(scale: 0.9, anchor: item.role == .user ? .bottomTrailing : .bottomLeading)
                                     .combined(with: .opacity).combined(with: .offset(y: 14)),
@@ -172,11 +177,21 @@ struct ConversationView: View {
                             .padding(.leading, 4)
                             .transition(.opacity)
                     }
-                    if case .failed(let e) = conversation.phase {
+                    if case .failed(let e) = conversation.phase, e != .readOnlyChat {
                         Banner(text: model.shown(e.fullMessage), systemImage: "exclamationmark.triangle.fill", tint: .orange) {
-                            Button(conversation.items.isEmpty ? "Reload" : "Retry") {
-                                if conversation.items.last?.role == .user { conversation.retry() } else { Task { await conversation.reload() } }
+                            if e == .runUnknown {
+                                Button("Continue Chat") { Task { await conversation.continueAfterUnknownRun() } }
+                            } else if conversation.canRetry {
+                                Button("Retry") { conversation.retry() }
+                                    .help("Send your last message again")
+                            } else {
+                                Button("Reload") { Task { await conversation.reload() } }
                             }
+                        }
+                    }
+                    if let error = conversation.promptError {
+                        Banner(text: model.shown(error), systemImage: "exclamationmark.triangle.fill", tint: .orange) {
+                            Button("OK") { conversation.promptError = nil }
                         }
                     }
                     Color.clear.frame(height: 1).id("bottom")
@@ -191,28 +206,72 @@ struct ConversationView: View {
             }
             .defaultScrollAnchor(.bottom)
             // Images and videos load after layout; stay pinned to the newest message as they grow.
-            .defaultScrollAnchor(.bottom, for: .sizeChanges)
+            .defaultScrollAnchor(following ? .bottom : nil, for: .sizeChanges)
+            // Only your own scrolling decides whether to follow. Reacting to the geometry instead feeds
+            // back into layout (following moves the content, which changes the geometry) and can loop.
+            .onScrollPhaseChange { old, new, context in
+                let byHand: [ScrollPhase] = [.tracking, .interacting, .decelerating]
+                scrolling = byHand.contains(new)
+                if !scrolling, byHand.contains(old) {
+                    let g = context.geometry
+                    atBottom = g.contentSize.height + g.contentInsets.bottom - g.visibleRect.maxY < 40
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !atBottom {
+                    Button {
+                        atBottom = true
+                        withAnimation(.smooth) { proxy.scrollTo("bottom", anchor: .bottom) }
+                    } label: {
+                        Image(systemName: "chevron.down").font(.body.weight(.semibold)).frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    .padding(16)
+                    .help("Jump to Latest")
+                    .accessibilityLabel("Jump to Latest")
+                    .transition(.scale(0.8).combined(with: .opacity))
+                }
+            }
+            .animation(.snappy(duration: 0.2), value: atBottom)
             .task(id: conversation.items.first?.id) {
                 guard CohortDebug.scrollToTop, let first = conversation.items.first?.id else { return }
                 try? await Task.sleep(for: .seconds(2.5))
                 proxy.scrollTo(first, anchor: .top)
             }
             .onChange(of: conversation.items.last?.id) {
+                // Your own message always comes into view; anything else only if you're at the end.
+                if conversation.items.last?.role == .user, conversation.items.last?.isLocal == true { atBottom = true }
+                guard following else { return }
                 withAnimation(.smooth) { proxy.scrollTo("bottom", anchor: .bottom) }
             }
-            .onChange(of: conversation.items.last?.text) { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: conversation.items.last?.text) { if following { proxy.scrollTo("bottom", anchor: .bottom) } }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            Composer(conversation: conversation, focused: $composerFocused)
+            VStack(spacing: 0) {
+                ForEach(conversation.prompts) { prompt in
+                    PromptCard(conversation: conversation, prompt: prompt)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 6)
+                        .frame(maxWidth: 820)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                if conversation.isReadOnly {
+                    ReadOnlyBar(conversation: conversation)
+                } else {
+                    Composer(conversation: conversation, focused: $composerFocused)
+                }
+            }
+            .frame(maxWidth: .infinity)
         }
         .onDrop(of: [.fileURL, .image], isTargeted: $dropTargeted) { providers in
-            guard agent.server != nil else { return false }
+            guard agent.server != nil, !conversation.isReadOnly else { return false }
             conversation.attach(providers)
             composerFocused = true
             return true
         }
         .overlay {
-            if dropTargeted && agent.server != nil {
+            if dropTargeted && agent.server != nil && !conversation.isReadOnly {
                 DropHighlight(tint: model.appearance.userBubble(bot: agent.tint))
             }
         }
@@ -226,7 +285,7 @@ struct ConversationView: View {
         }
         .navigationTitle(agent.displayName)
         .navigationSubtitle(model.shown(conversation.title))
-        .task { await conversation.loadIfNeeded() }
+        .task(id: agent.connection == .connected) { await conversation.opened() }
         .onAppear { composerFocused = true }
     }
 
@@ -282,6 +341,8 @@ struct MessageRow: View {
     @Environment(AppModel.self) private var model
     let item: ChatItem
     let agent: AgentState
+    /// Where a message that didn't get through can be sent again (nil in routine transcripts).
+    var conversation: ConversationState?
 
     var body: some View {
         if let event = item.event {
@@ -314,12 +375,30 @@ struct MessageRow: View {
                     Label("\(item.imageCount) image\(item.imageCount == 1 ? "" : "s")", systemImage: "photo")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                if let failure = item.failure, let conversation { undelivered(failure, conversation) }
             }
             if item.role == .assistant { Spacer(minLength: 80) }
         }
     }
 
     private var isUser: Bool { item.role == .user }
+
+    private func undelivered(_ failure: HermesError, _ conversation: ConversationState) -> some View {
+        HStack(spacing: 8) {
+            Label("Not delivered", systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
+                .help(model.shown(failure.fullMessage))
+            if !conversation.isReadOnly {
+                Button("Retry") { conversation.retry(item.id) }.disabled(conversation.isBusy)
+            }
+            Button("Copy") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(item.text, forType: .string)
+            }
+            Button("Delete") { conversation.discard(item.id) }
+        }
+        .buttonStyle(.link)
+        .font(.caption)
+    }
 
     private var bubble: some View {
         let theme = model.appearance
@@ -350,7 +429,7 @@ struct MessageRow: View {
                 RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(agent.tint.opacity(0.45), lineWidth: 1)
             }
         }
-        .accessibilityLabel("\(isUser ? "You" : agent.displayName): \(item.text)")
+        .accessibilityLabel("\(isUser ? "You" : agent.displayName): \(model.shown(item.text))")
     }
 
     /// SwiftUI `Text` only renders inline Markdown, so turn block syntax (bullets, numbered
@@ -402,17 +481,26 @@ struct MessageRow: View {
     }
 }
 
-/// Message text with each link's website icon in front of it.
+/// Message text: code blocks and tables laid out as such, and links with their website's icon.
 struct RichText: View {
     @Environment(AppModel.self) private var model
     let text: String
 
     var body: some View {
-        composed.textSelection(.enabled)
+        let blocks = MarkdownBlock.parse(model.shown(text))
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .text(let text): composed(text).textSelection(.enabled)
+                case .code(let language, let code): CodeBlockView(language: language, code: code)
+                case .table(let header, let alignments, let rows): TableView(header: header, alignments: alignments, rows: rows)
+                }
+            }
+        }
     }
 
-    private var composed: Text {
-        let a = MessageRow.render(model.shown(text))
+    private func composed(_ text: String) -> Text {
+        let a = MessageRow.render(text)
         guard model.appearance.showLinkIcons, a.runs.contains(where: { $0.link != nil }) else { return Text(a) }
         var result = Text(verbatim: "")
         var segmentStart = a.startIndex
@@ -750,13 +838,22 @@ struct Composer: View {
                 .disabled(conversation.agent.server == nil)
                 .help("Attach Files… (⇧⌘A)\nPictures, PDFs, documents and text files. You can also paste or drop them here.")
                 .accessibilityLabel("Attach Files")
-                TextField("Message \(conversation.agent.displayName)", text: $conversation.draftText, axis: .vertical)
+                if conversation.agent.server?.canPickModel == true { ModelMenu(conversation: conversation) }
+                TextField(conversation.canSteer ? "Add instructions while \(conversation.agent.displayName) works" : "Message \(conversation.agent.displayName)", text: $conversation.draftText, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...8)
                     .focused(focused)
                     .onSubmit(send)
                     .padding(.vertical, 4)
                     .accessibilityLabel("Message")
+                if canSteer {
+                    Button(action: conversation.steer) {
+                        GlassSymbol(systemName: "arrow.turn.down.right", tint: model.appearance.userBubble(bot: conversation.agent.tint), size: 26)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Add to the Reply in Progress (Return)")
+                    .accessibilityLabel("Add to the Reply in Progress")
+                }
                 if conversation.isBusy {
                     Button(action: conversation.stop) {
                         GlassSymbol(systemName: "stop.fill", tint: model.appearance.userBubble(bot: conversation.agent.tint),
@@ -787,7 +884,7 @@ struct Composer: View {
             if let error = conversation.attachmentError {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text(error).fixedSize(horizontal: false, vertical: true)
+                    Text(error).lineLimit(4).help(error)
                     Spacer(minLength: 0)
                     Button { withAnimation(.smooth) { conversation.attachmentError = nil } } label: {
                         Image(systemName: "xmark").font(.caption2.weight(.bold))
@@ -821,8 +918,16 @@ struct Composer: View {
 
     private var canSend: Bool { conversation.canSend }
 
+    /// Mid-reply, what you type is added to the reply in progress. Files wait for the next message.
+    private var canSteer: Bool {
+        conversation.canSteer && conversation.draftAttachments.isEmpty
+            && !conversation.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private func send() {
-        if canSend { conversation.send() }
+        if conversation.isBusy {
+            if canSteer { conversation.steer() }
+        } else if canSend { conversation.send() }
     }
 
     /// Files or a picture on the clipboard: attach them. Plain text pastes as usual. Only when the
