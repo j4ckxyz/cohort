@@ -25,7 +25,7 @@ L=/Library/Developer/CommandLineTools/Library/Developer/usr/lib
 swift test -Xswiftc -F$F -Xlinker -F$F -Xlinker -rpath -Xlinker $F -Xlinker -rpath -Xlinker $L
 ```
 
-Add `--disable-keychain` if it hangs. 121 tests in 18 suites pass (36 at the audit).
+Add `--disable-keychain` if it hangs. 130 tests in 19 suites pass (36 at the audit).
 
 ## Decisions for the owner
 

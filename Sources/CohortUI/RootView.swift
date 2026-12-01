@@ -45,7 +45,7 @@ public struct RootView: View {
         }
         .redacted(reason: model.appearance.hidePersonalInfo ? .privacy : [])
         .animation(.smooth(duration: 0.2), value: model.appearance.hidePersonalInfo)
-        .sheet(isPresented: $model.presentingAddAgent) { AddAgentSheet() }
+        .sheet(isPresented: $model.presentingAddServer) { AddServerSheet() }
         .sheet(isPresented: $model.presentingNewBot) { NewBotSheet() }
         .sheet(isPresented: $model.presentingHelp) { HelpView() }
         .alert(model.alert?.title ?? "", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } }),
@@ -79,13 +79,21 @@ public struct CohortCommands: Commands {
             Button("New Bot…") { model.presentingNewBot = true }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(model.botHosts.isEmpty)
+            Divider()
+            Button("Add Server…") { model.presentingAddServer = true }
+                .disabled(model.agents.isEmpty)   // the welcome screen is the form
         }
         SidebarCommands()
-        InspectorCommands()
         CommandGroup(after: .sidebar) {
+            // Not InspectorCommands: its item stays off, as the inspector only exists once you're signed in.
+            Button(model.showInspector ? "Hide Inspector" : "Show Inspector") { model.showInspector.toggle() }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(model.agents.isEmpty)
+            Divider()
             Toggle("Hide Personal Info", isOn: Binding(get: { model.appearance.hidePersonalInfo },
                                                        set: { model.appearance.hidePersonalInfo = $0 }))
                 .keyboardShortcut("h", modifiers: [.command, .shift])
+            Toggle("Show Scheduled & Sub-Agent Runs", isOn: Binding(get: { model.showAutomatedRuns }, set: { model.showAutomatedRuns = $0 }))
             Divider()
             Button("Refresh") { Task { await model.refreshAll() } }
                 .keyboardShortcut("r")

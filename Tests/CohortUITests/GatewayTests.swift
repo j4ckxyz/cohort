@@ -193,6 +193,82 @@ func withGateway(_ kind: GatewayKind, _ body: (Rig) async throws -> Void) async 
         }
     }
 
+    @Test func loggingOutLeavesOtherServersAlone() async throws {
+        try await withGateway(.webapp) { rig in
+            let other = try await ServerProcess("mock_hermes_gateway.py", ["--port", "0", "--with-parent"])
+            defer { other.shutDown() }
+            let (m, first) = try await rig.signedIn()
+            m.rename(first, to: "Mine")
+            let second = try await m.signIn(address: "http://127.0.0.1:\(other.port)", username: "admin", password: "mock-password")
+            #expect(m.servers.count == 2 && m.servers.allSatisfy { $0.status == .connected && $0.agents.count == 2 })
+            #expect(m.selection == .agent(second.id))
+            m.selection = .agent(first.id)
+
+            let id = first.account.signIn!.id
+            let saved = try #require(rig.secrets.key(for: id))
+            m.logOut(of: m.servers[0])
+            #expect(m.servers.map(\.id) == [second.account.signIn!.id.uuidString])
+            #expect(m.selection?.agentID.uuidString != nil && m.agent(m.selection?.agentID) != nil)
+            #expect(rig.secrets.key(for: id) == nil)
+            #expect(rig.secrets.key(for: second.account.signIn!.id) != nil)
+            let cookies = try JSONDecoder().decode([String: String].self, from: Data(saved.utf8))
+            let stale = GatewayConnection(baseURL: URL(string: rig.url)!, cookies: cookies)
+            try await eventually("the session should end on the server") {
+                do { _ = try await GatewayClient(connection: stale, profile: nil).listSessions(limit: 1); return false } catch HermesError.signInExpired { return true }
+            }
+            await m.refresh(second)
+            #expect(second.connection == .connected)
+            #expect(rig.model().agents.map(\.id) == m.agents.map(\.id))
+
+            // Back in, as new.
+            let again = try await rig.signIn(m)
+            #expect(m.servers.count == 2 && again.displayName != "Mine")
+            m.logOut(of: m.servers[0])
+            m.logOut(of: m.servers[0])
+            #expect(m.agents.isEmpty && m.servers.isEmpty && m.selection == nil)
+        }
+    }
+
+    @Test(arguments: [GatewayKind.standalone, .webapp]) func loggingOutMidReplyLetsGo(_ kind: GatewayKind) async throws {
+        try await withGateway(kind) { rig in
+            let (m, a) = try await rig.signedIn()
+            let c = try rig.chat(m, a)
+            c.draftText = "SLOW"
+            c.send()
+            try await eventually("the reply should start") { m.isWorking(a) && c.sessionID != nil }
+            m.logOut(of: m.servers[0])
+            #expect(m.agents.isEmpty)
+            try await eventually("the chat should stop following it") { !c.isBusy }
+            #expect(!m.isWorking(a) && rig.defaults.data(forKey: "pendingRuns").map { String(decoding: $0, as: UTF8.self) } ?? "[]" == "[]")
+            #expect(m.conversation(for: .session(agent: a.id, id: c.sessionID ?? "")) == nil)
+        }
+    }
+
+    @Test(arguments: [GatewayKind.standalone, .webapp]) func removedBotsCanComeBack(_ kind: GatewayKind) async throws {
+        try await withGateway(kind) { rig in
+            let (m, _) = try await rig.signedIn()
+            let before = Set(m.agents.map(\.account.endpoint))
+            m.removeAgent(m.agents[1])
+            #expect(m.hiddenBots(on: m.servers[0]) == 1)
+            await m.restoreHiddenBots(on: m.servers[0])
+            #expect(Set(m.agents.map(\.account.endpoint)) == before)
+            #expect(m.hiddenBots(on: m.servers[0]) == 0)
+            #expect(m.agents.allSatisfy { $0.connection == .connected })
+        }
+    }
+
+    @Test(arguments: GatewayKind.all) func showsHowTheServerIsDoing(_ kind: GatewayKind) async throws {
+        try await withGateway(kind) { rig in
+            let (m, _) = try await rig.signedIn()
+            await m.refreshServerStatus()
+            let status = try #require(m.status(of: m.servers[0]))
+            #expect(status.version?.isEmpty == false && status.releaseDate?.isEmpty == false && status.isRunning != nil)
+            m.logOut(of: m.servers[0])
+            await m.refreshServerStatus()
+            #expect(m.servers.isEmpty)
+        }
+    }
+
     @Test(arguments: GatewayKind.all) func sendsAndReceives(_ kind: GatewayKind) async throws {
         try await withGateway(kind) { rig in
             let (m, a) = try await rig.signedIn()
@@ -474,6 +550,53 @@ func withGateway(_ kind: GatewayKind, _ body: (Rig) async throws -> Void) async 
                 try await m.signIn(address: mock.endpoint.baseURL.absoluteString, username: "admin", password: "x")
             }
             #expect(m.agents.isEmpty)
+        }
+    }
+
+    @Test(arguments: [GatewayKind.standalone, .webapp]) func aPassingRefusalDoesNotSignYouOut(_ kind: GatewayKind) async throws {
+        try await withGateway(kind) { rig in
+            let (m, a) = try await rig.signedIn()
+            func refuse(_ n: Int) async throws {
+                var r = URLRequest(url: URL(string: rig.url + "/_mock/set")!)
+                r.httpMethod = "POST"
+                r.httpBody = try JSONSerialization.data(withJSONObject: ["refuse": n])
+                _ = try await URLSession.shared.data(for: r)
+            }
+            let saved = rig.secrets.key(for: a.account.signIn!.id)
+            try await refuse(1)
+            await m.refresh(a)
+            #expect(a.connection == .connected)
+            // A longer one shows, and ends without the password.
+            try await refuse(1_000)
+            await m.refresh(a)
+            #expect(a.needsSignIn)
+            #expect(rig.secrets.key(for: a.account.signIn!.id) == saved)
+            try await refuse(0)
+            await m.refresh(a)
+            #expect(a.connection == .connected)
+        }
+    }
+
+    /// The gateway restarts after giving a ticket for the live connection and before it's used.
+    @Test(arguments: [GatewayKind.standalone, .webapp]) func aRestartWhileConnectingIsNotARefusal(_ kind: GatewayKind) async throws {
+        try await withGateway(kind) { rig in
+            func set(_ values: [String: Int]) async throws {
+                var r = URLRequest(url: URL(string: rig.url + "/_mock/set")!)
+                r.httpMethod = "POST"
+                r.httpBody = try JSONSerialization.data(withJSONObject: values)
+                _ = try await URLSession.shared.data(for: r)
+            }
+            func connect() async throws {
+                let c = GatewayConnection(baseURL: URL(string: rig.url)!)
+                try await c.signIn(username: "admin", password: "mock-password")
+                defer { Task { await c.close() } }
+                _ = try await c.profiles()
+            }
+            try await set(["lose_tickets": 1])
+            try await connect()
+            // A server that always says no is still reported as one.
+            try await set(["lose_tickets": 1_000])
+            await #expect(throws: HermesError.forbidden("The gateway refused the live connection (HTTP 403).")) { try await connect() }
         }
     }
 

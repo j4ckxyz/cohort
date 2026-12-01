@@ -19,9 +19,27 @@ struct SidebarView: View {
             if !model.pinnedAgents.isEmpty {
                 Section("Pinned") { ForEach(model.pinnedAgents) { rows(for: $0) } }
             }
-            Section(model.pinnedAgents.isEmpty ? "Agents" : "All Agents") {
-                ForEach(model.pendingBots) { PendingBotRow(bot: $0) }
-                ForEach(model.otherAgents) { rows(for: $0) }
+            let servers = model.servers
+            if servers.count < 2 {
+                Section(model.pinnedAgents.isEmpty ? "Agents" : "All Agents") {
+                    ForEach(model.pendingBots) { PendingBotRow(bot: $0) }
+                    ForEach(model.otherAgents) { rows(for: $0) }
+                }
+            } else {
+                if !model.pendingBots.isEmpty {
+                    Section("New") { ForEach(model.pendingBots) { PendingBotRow(bot: $0) } }
+                }
+                // Every server has its own "Hermes", so say whose bots these are.
+                ForEach(servers) { server in
+                    let mine = model.otherAgents.filter { agent in server.agents.contains { $0.id == agent.id } }
+                    if !mine.isEmpty {
+                        Section {
+                            ForEach(mine) { rows(for: $0) }
+                        } header: {
+                            HideableText(server.shortName, selectable: false)
+                        }
+                    }
+                }
             }
         }
         .listStyle(.sidebar)
@@ -427,7 +445,7 @@ private struct RenameChatSheet: View {
     }
 }
 
-private struct KeySheet: View {
+struct KeySheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let agent: AgentState

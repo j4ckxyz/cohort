@@ -332,3 +332,44 @@ import Testing
         #expect(kinds("ends with \\\"\\", "js").isEmpty == false)
     }
 }
+
+@Suite(.serialized) struct SettingsTests {
+    @Test func windowFollowsApplesRulesForSettings() throws {
+        let suite = "cohort-settings-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(store: AccountStore(directory: nil), secrets: InMemorySecretStore(), defaults: defaults)
+        SettingsNavigation.shared.selectedTab = .servers
+        let controller = SettingsWindowController(model: model)
+        let window = try #require(controller.window)
+        window.layoutIfNeeded()
+        #expect(window.title == "Servers")
+        #expect(window.standardWindowButton(.closeButton)?.isEnabled == true)
+        #expect(window.standardWindowButton(.miniaturizeButton)?.isEnabled != true)
+        #expect(window.standardWindowButton(.zoomButton)?.isEnabled != true)
+        #expect(window.frame.width == 720)
+        #expect(SettingsTab.allCases.allSatisfy { $0.title.isEmpty == false })
+    }
+
+    @Test func removingAKeyServerForgetsItsKeys() async throws {
+        try await withMock { mock in
+            let (m, a) = try await mock.app()
+            let ids = m.agents.map(\.id)
+            #expect(m.servers.count == 1 && m.servers[0].signIn == nil)
+            m.logOut(of: m.servers[0])
+            #expect(m.agents.isEmpty && m.servers.isEmpty)
+            #expect(ids.allSatisfy { mock.secrets.key(for: $0) == nil })
+            // Adding it again works.
+            let again = try await m.addAgent(address: a.account.endpoint.baseURL.absoluteString, profile: nil, apiKey: "mock-default-key-0001")
+            #expect(again.connection == .connected)
+        }
+    }
+
+    @Test func shortServerNames() {
+        func name(_ s: String) -> String { HermesServer(id: s, baseURL: URL(string: s)!, signIn: nil, agents: []).shortName }
+        #expect(name("https://my-server.tailnet.ts.net") == "my-server")
+        #expect(name("https://my-server.tailnet.ts.net:9443") == "my-server.tailnet.ts.net:9443")
+        #expect(name("http://100.64.0.1") == "100.64.0.1")
+        #expect(name("http://localhost") == "localhost")
+    }
+}

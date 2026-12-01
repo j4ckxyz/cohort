@@ -3,31 +3,34 @@ import HermesKit
 import SwiftUI
 
 public enum SettingsTab: String, CaseIterable, Identifiable {
-    case general, appearance, advanced
+    case general, servers, appearance, privacy
 
     public var id: Self { self }
 
-    var title: LocalizedStringKey {
+    var title: String {
         switch self {
-        case .general: "General"
-        case .appearance: "Appearance"
-        case .advanced: "Advanced"
+        case .general: String(localized: "General")
+        case .servers: String(localized: "Servers")
+        case .appearance: String(localized: "Appearance")
+        case .privacy: String(localized: "Privacy")
         }
     }
 
     var systemImage: String {
         switch self {
         case .general: "gearshape.fill"
+        case .servers: "server.rack"
         case .appearance: "paintbrush.fill"
-        case .advanced: "slider.horizontal.3"
+        case .privacy: "hand.raised.fill"
         }
     }
 
     var tint: Color {
         switch self {
         case .general: .gray
+        case .servers: .indigo
         case .appearance: .blue
-        case .advanced: .indigo
+        case .privacy: .teal
         }
     }
 }
@@ -35,7 +38,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
 @Observable
 final class SettingsNavigation {
     static let shared = SettingsNavigation()
-    var selectedTab: SettingsTab? = .general
+    var selectedTab = SettingsTab.general
     private init() {}
 }
 
@@ -43,26 +46,40 @@ final class SettingsNavigation {
 /// macOS 26 Liquid Glass chrome, which a SwiftUI `Settings` scene doesn't expose.
 public final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private static var shared: SettingsWindowController?
+    private static let tabKey = "settingsTab", frameName = "SettingsWindow"
 
+    /// Opens on `tab`, or else the pane you last looked at.
     public static func show(tab: SettingsTab? = nil, model: AppModel) {
-        if let tab { SettingsNavigation.shared.selectedTab = tab }
+        let last = shared == nil ? model.defaults.string(forKey: tabKey).flatMap(SettingsTab.init) : nil
+        if let tab = tab ?? last { SettingsNavigation.shared.selectedTab = tab }
         if shared == nil { shared = SettingsWindowController(model: model) }
         shared?.showWindow(nil)
     }
 
-    private init(model: AppModel) {
+    init(model: AppModel) {
+        // Like System Settings: closable, as tall as you like, never minimised or zoomed.
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: CGSize(width: 720, height: 560)),
-            styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         super.init(window: window)
-        window.title = String(localized: "Settings")
         window.toolbarStyle = .automatic
-        window.setFrameAutosaveName("SettingsWindow")
-        window.minSize = NSSize(width: 640, height: 480)
-        window.center()
+        window.collectionBehavior = [.fullScreenNone, .fullScreenDisallowsTiling]
+        let root = SettingsView { [weak window] tab in
+            window?.title = tab.title
+            model.defaults.set(tab.rawValue, forKey: Self.tabKey)
+        }
+        let content = NSHostingController(rootView: root.environment(model))
+        content.sizingOptions = []
+        window.contentViewController = content
+        window.title = SettingsNavigation.shared.selectedTab.title
+        window.setContentSize(NSSize(width: 720, height: 560))
+        window.contentMinSize = NSSize(width: 720, height: 420)
+        window.contentMaxSize = NSSize(width: 720, height: 2_000)
+        window.standardWindowButton(.zoomButton)?.isEnabled = false
+        if !window.setFrameUsingName(Self.frameName) { window.center() }
+        window.setFrameAutosaveName(Self.frameName)
         window.delegate = self
-        window.contentViewController = NSHostingController(rootView: SettingsView().environment(model))
     }
 
     @available(*, unavailable)
@@ -80,15 +97,19 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 }
 
 public struct SettingsView: View {
+    @Environment(AppModel.self) private var model
     @State private var navigation = SettingsNavigation.shared
+    private let onTab: (SettingsTab) -> Void
 
-    public init(tab: SettingsTab? = nil) {
+    public init(tab: SettingsTab? = nil, onTab: @escaping (SettingsTab) -> Void = { _ in }) {
         if let tab { SettingsNavigation.shared.selectedTab = tab }
+        self.onTab = onTab
     }
 
     public var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
-            List(selection: $navigation.selectedTab) {
+            // A click on empty space can't leave no pane selected.
+            List(selection: Binding(get: { navigation.selectedTab as SettingsTab? }, set: { if let tab = $0 { navigation.selectedTab = tab } })) {
                 ForEach(SettingsTab.allCases) { tab in
                     Label {
                         Text(tab.title)
@@ -104,25 +125,60 @@ public struct SettingsView: View {
             .toolbar(removing: .sidebarToggle)
         } detail: {
             Group {
-                switch navigation.selectedTab ?? .general {
+                switch navigation.selectedTab {
                 case .general: GeneralSettingsPane()
+                case .servers: ServersSettingsPane()
                 case .appearance: AppearanceSettingsPane()
-                case .advanced: AdvancedSettingsPane()
+                case .privacy: PrivacySettingsPane()
                 }
             }
-            .navigationTitle((navigation.selectedTab ?? .general).title)
+            .navigationTitle(navigation.selectedTab.title)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 640, minHeight: 480)
+        .frame(minWidth: 720, minHeight: 420)
+        .redacted(reason: model.appearance.hidePersonalInfo ? .privacy : [])
+        .onChange(of: navigation.selectedTab, initial: true) { _, tab in onTab(tab) }
     }
 }
 
-private extension View {
+extension View {
     func settingsPane() -> some View {
         formStyle(.grouped)
+            .toggleStyle(MiniSwitch())
+            .controlSize(.small)
             .scrollContentBackground(.hidden)
             .contentMargins(.top, 8, for: .scrollContent)
+    }
+}
+
+/// The switch Apple's guidelines ask for in a grouped form.
+private struct MiniSwitch: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        LabeledContent {
+            Toggle(isOn: configuration.$isOn) { configuration.label }
+                .toggleStyle(.switch).labelsHidden().controlSize(.mini)
+        } label: {
+            configuration.label
+        }
+    }
+}
+
+/// A control's name, and a line on what it does.
+struct SettingLabel: View {
+    let title: LocalizedStringKey
+    let detail: LocalizedStringKey
+
+    init(_ title: LocalizedStringKey, _ detail: LocalizedStringKey) {
+        self.title = title
+        self.detail = detail
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+            Text(detail).font(.subheadline).foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -130,61 +186,58 @@ private extension View {
 
 struct GeneralSettingsPane: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
-        @Bindable var model = model
         @Bindable var appearance = model.appearance
         Form {
-            Section("Sidebar") {
-                Toggle(isOn: $model.showAutomatedRuns) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Show scheduled and sub-agent runs")
-                        Text("Hermes records every routine run and delegated sub-agent as its own session. Cohort hides them so only your conversations are listed. Each routine’s runs are always available under Routines.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            Section("Links & Media") {
-                Toggle(isOn: $appearance.showLinkIcons) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Show website icons next to links")
-                        Text("Icons are downloaded from each linked website, the same way a browser does. Off by default: a message could name an address chosen to tell that site something.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Toggle(isOn: $appearance.loadWebMedia) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Show images and videos from the web")
-                        Text("Off, each one waits for a click. On, they’re fetched from those websites as soon as a message shows, so a message your agent was tricked into writing could leak information through the address.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            Section("Replies") {
-                Toggle(isOn: $appearance.backgroundReplies) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Keep replies going in the background")
-                        Text("Your agent finishes a reply on the server even if you switch chats, lose your connection or quit Cohort. With an API key, Hermes doesn’t send pictures your agent attaches with these replies, so those show as files. Turn this off to see them inline, with replies stopping if Cohort quits. When you’re signed in with a username and password, replies always keep going and pictures show.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
             Section("Notifications") {
                 Toggle(isOn: Binding(get: { appearance.notifications }, set: { appearance.notifications = $0; model.updateBadge() })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Notify me about new messages")
-                        Text("For chats you aren’t looking at, and when an agent needs an answer. The Dock icon counts unread chats. While Hide Personal Info is on, notifications don’t show what was said.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                    SettingLabel("Notify me about new messages", "For chats you aren’t looking at, with a count on the Dock icon.")
                 }
-            }
-            Section("Updates") {
-                LabeledContent("New messages") {
-                    Text(model.agents.contains { $0.account.signIn == nil } ? "Checked every few seconds while Cohort is open" : "Announced by your server as they arrive")
-                        .foregroundStyle(.secondary)
+                if let id = Bundle.main.bundleIdentifier, let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)") {
+                    LabeledContent("Sounds and banners") {
+                        Button("Open System Settings…") { openURL(url) }
+                    }
                 }
             }
             SoftwareUpdateSection()
+            if model.servers.contains(where: { $0.signIn == nil }) {
+                Section("API Key Servers") {
+                    Toggle(isOn: $appearance.backgroundReplies) {
+                        SettingLabel("Keep replies going in the background",
+                                     "Replies finish even if you quit Cohort, but pictures in them show as files.")
+                    }
+                }
+            }
+        }
+        .settingsPane()
+    }
+}
+
+// MARK: - Privacy
+
+struct PrivacySettingsPane: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var appearance = model.appearance
+        Form {
+            Section {
+                Toggle(isOn: $appearance.loadWebMedia) {
+                    SettingLabel("Load images and videos from the web", "When off, each one waits for a click.")
+                }
+                Toggle(isOn: $appearance.showLinkIcons) {
+                    SettingLabel("Show website icons next to links", "Downloaded from each linked website.")
+                }
+            } header: {
+                Text("Web Content")
+            } footer: {
+                Text("A message your agent was tricked into writing could leak information through a web address. Leave these off and Cohort fetches nothing from the web until you click it.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .settingsPane()
     }
@@ -206,22 +259,15 @@ private struct SoftwareUpdateSection: View {
                 }
                 Toggle(isOn: Binding(get: { updater.automaticallyDownloadsUpdates },
                                      set: { updater.automaticallyDownloadsUpdates = $0 })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Download and install updates automatically")
-                        Text("Updates install when you quit Cohort.").font(.caption).foregroundStyle(.secondary)
-                    }
+                    SettingLabel("Install updates automatically", "When you quit Cohort.")
                 }
                 .disabled(!updater.automaticallyChecksForUpdates)
                 LabeledContent {
                     Button("Check Now") { updater.checkForUpdates() }
                         .disabled(!updater.canCheckForUpdates)
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Releases come from GitHub")
-                        Text(updater.lastUpdateCheckDate.map { "Last checked \($0.formatted(.relative(presentation: .named)))" }
-                             ?? (updater.canCheckForUpdates ? "Not checked yet" : "Development builds don’t update"))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                    Text(updater.lastUpdateCheckDate.map { "Last checked \($0.formatted(.relative(presentation: .named)))" }
+                         ?? (updater.canCheckForUpdates ? "Not checked yet" : "Development builds don’t update"))
                 }
             }
         }
@@ -255,10 +301,10 @@ struct AppearanceSettingsPane: View {
                         }
                     }
                 }
-                Text(appearance.bubbleColor == .bot
-                     ? "Each chat uses that bot’s colour, as set on your Hermes server."
-                     : appearance.bubbleColor.title)
-                    .font(.caption).foregroundStyle(.secondary)
+                if appearance.bubbleColor == .bot {
+                    Text("Each chat uses that bot’s colour, as set on your Hermes server.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
             }
 
             Section("Chat Background") {
@@ -398,83 +444,5 @@ private struct ThemePreview: View {
         }
         .clipShape(.rect(cornerRadius: 12, style: .continuous))
         .accessibilityHidden(true)
-    }
-}
-
-// MARK: - Advanced
-
-struct AdvancedSettingsPane: View {
-    @Environment(AppModel.self) private var model
-    @State private var connecting = false
-    @State private var helping = false
-    @State private var removing: AgentState?
-
-    var body: some View {
-        Form {
-            Section {
-                ForEach(model.agents) { agent in
-                    HStack(spacing: 10) {
-                        AgentAvatar(agent: agent, size: 26)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(agent.displayName)
-                            Text(agent.account.endpoint.displayHost + " · " + (agent.account.endpoint.profile ?? "default"))
-                                .privacySensitive()
-                                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                        }
-                        Spacer()
-                        status(agent)
-                        Button(role: .destructive) { removing = agent } label: { Image(systemName: "minus.circle") }
-                            .buttonStyle(.borderless)
-                            .help("Remove from Cohort")
-                    }
-                }
-            } header: {
-                Text("Bots")
-            } footer: {
-                Text("Cohort finds the bots on your server automatically. Removing one only forgets it on this Mac.")
-                    .foregroundStyle(.secondary)
-            }
-
-            Section {
-                LabeledContent {
-                    Button("Connect…") { connecting = true }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Another server or profile")
-                        Text("Sign in to a Hermes server, or connect with an API key.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                LabeledContent {
-                    Button("Setup Help…") { helping = true }
-                } label: {
-                    Text("Setting up Hermes for Cohort")
-                }
-            } header: {
-                Text("Connections")
-            }
-        }
-        .settingsPane()
-        .sheet(isPresented: $connecting) { AddAgentSheet() }
-        .sheet(isPresented: $helping) { HelpView() }
-        .confirmationDialog("Remove “\(removing?.displayName ?? "")” from Cohort?",
-                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-                            presenting: removing) { agent in
-            Button("Remove", role: .destructive) { model.removeAgent(agent) }
-        } message: { _ in
-            Text("The bot and its chats stay on your Hermes server.")
-        }
-    }
-
-    @ViewBuilder private func status(_ agent: AgentState) -> some View {
-        if agent.needsSignIn {
-            Label("Signed out", systemImage: "lock.fill").labelStyle(.titleAndIcon).font(.caption).foregroundStyle(.secondary)
-        } else if agent.needsKey {
-            Label("Needs key", systemImage: "lock.fill").labelStyle(.titleAndIcon).font(.caption).foregroundStyle(.secondary)
-        } else if agent.connection.error != nil {
-            Label("Offline", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
-        } else if let v = agent.server?.version {
-            Text("Hermes \(v)").font(.caption).foregroundStyle(.secondary)
-        }
     }
 }

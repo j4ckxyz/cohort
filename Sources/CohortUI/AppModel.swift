@@ -22,6 +22,36 @@ public enum ConnectionState: Equatable {
     var error: HermesError? { if case .failed(let e) = self { e } else { nil } }
 }
 
+/// One Hermes server: the bots reached with one sign-in, or with API keys at one address.
+public struct HermesServer: Identifiable {
+    public let id: String
+    public let baseURL: URL
+    /// Nil when it's reached with API keys.
+    public let signIn: GatewaySignIn?
+    public var agents: [AgentState]
+
+    static func id(of account: AgentAccount) -> String { account.signIn?.id.uuidString ?? account.endpoint.baseURL.absoluteString }
+
+    public var host: String { HermesEndpoint(baseURL: baseURL).displayHost }
+
+    /// "my-server" for my-server.tailnet.ts.net; addresses and ports stay whole.
+    public var shortName: String {
+        guard baseURL.port == nil, let host = baseURL.host(), !host.contains(":"),
+              !host.allSatisfy({ $0.isNumber || $0 == "." }) else { return host }
+        return String(host.prefix { $0 != "." })
+    }
+
+    public enum Status: Equatable { case connected, connecting, signedOut, needsKey, offline(HermesError) }
+
+    public var status: Status {
+        if agents.contains(where: \.needsSignIn) { return .signedOut }
+        if agents.contains(where: { $0.connection == .connected }) { return .connected }
+        if agents.contains(where: { $0.connection == .connecting || $0.connection == .idle }) { return .connecting }
+        if let e = agents.first(where: { !$0.isLocked })?.connection.error { return .offline(e) }
+        return .needsKey
+    }
+}
+
 /// Live state for one agent (a Hermes profile).
 @Observable
 public final class AgentState: Identifiable {
@@ -142,7 +172,7 @@ public final class AppModel {
     public var alert: AppAlert?
     public var searchText = ""
     public var showInspector = true
-    public var presentingAddAgent = false
+    public var presentingAddServer = false
     public var presentingHelp = false
     /// App updates (Sparkle in the shipping app; nil in previews and the snapshot tool).
     public var updater: (any SoftwareUpdater)?
@@ -174,7 +204,9 @@ public final class AppModel {
     /// Hosts whose profile roster was already looked up this launch.
     @ObservationIgnored private var discoveredHosts: Set<String> = []
     /// "<base url>|<profile>" the user removed, so discovery doesn't bring them back.
-    @ObservationIgnored private var dismissedProfiles: Set<String>
+    private var dismissedProfiles: Set<String>
+    /// By sign-in.
+    private var serverStatus: [UUID: GatewayStatus] = [:]
     /// Turns in progress, by conversation: drives the working avatar and the sidebar's "typing" line.
     private var workingTurns: [ObjectIdentifier: WorkingTurn] = [:]
     /// Chats where the agent is mid-reply for someone else (Discord, another app, an earlier launch),
@@ -304,9 +336,10 @@ public final class AppModel {
             selection = .agent(existing.id)
             return existing
         }
-        dismissedProfiles.remove(dismissKey(endpoint))
         let client = HermesClient(endpoint: endpoint, apiKey: apiKey)
         let info = try await client.negotiate()
+        dismissedProfiles.remove(dismissKey(endpoint))
+        defaults.set(Array(dismissedProfiles), forKey: "dismissedProfiles")
         let account = AgentAccount(endpoint: endpoint)
         secrets.setKey(apiKey, for: account.id)
         let agent = AgentState(account: account, apiKey: apiKey)
@@ -369,6 +402,7 @@ public final class AppModel {
     private func forgetGateway(_ id: UUID) {
         let g = gateways.removeValue(forKey: id)
         gatewayTasks.removeValue(forKey: id)?.forEach { $0.cancel() }
+        serverStatus[id] = nil
         secrets.removeKey(for: id)
         // End the session on the server too.
         Task { await g?.signOut() }
@@ -405,8 +439,7 @@ public final class AppModel {
         }
         if existing == nil {
             // Asked for again, so bots removed earlier come back.
-            dismissedProfiles = dismissedProfiles.filter { !$0.hasPrefix(base.absoluteString + "|") }
-            defaults.set(Array(dismissedProfiles), forKey: "dismissedProfiles")
+            showHidden(at: base)
         }
         for agent in agents where agent.account.signIn?.id == signIn.id { agent.account.signIn = signIn }
         discoveredHosts.insert(base.absoluteString)
@@ -481,6 +514,8 @@ public final class AppModel {
             guard !agents.contains(where: { $0.account.endpoint == endpoint }), !isReachedThroughGateway(endpoint),
                   !dismissedProfiles.contains(dismissKey(endpoint)) else { continue }
             let shared = (try? await HermesClient(endpoint: endpoint, apiKey: donorKey).negotiate()) != nil
+            // The server may have been removed meanwhile.
+            guard self.agent(agent.id) != nil else { return }
             let found = addAgentUnverified(endpoint: endpoint, apiKey: shared ? donorKey : "")
             await connect(found)
         }
@@ -503,9 +538,32 @@ public final class AppModel {
         return agent
     }
 
+    /// Forget a bot on this Mac, and don't find it again.
     public func removeAgent(_ agent: AgentState) {
         dismissedProfiles.insert(dismissKey(agent.account.endpoint))
         defaults.set(Array(dismissedProfiles), forKey: "dismissedProfiles")
+        forget(agent)
+        if selection?.agentID == agent.id { selection = agents.first.map { .agent($0.id) } }
+        persist()
+        updateBadge()
+    }
+
+    /// Everything kept about a bot.
+    private func forget(_ agent: AgentState) {
+        // Replies go on at the server; this Mac stops following them.
+        agent.attempt += 1
+        for c in conversations.values where c.agent === agent { c.abandon() }
+        agent.draft?.abandon()
+        conversations = conversations.filter { $0.value.agent !== agent }
+        for run in pendingRuns where run.agentID == agent.id { runEnded(run.runID) }
+        remoteWork = remoteWork.filter { !$0.key.hasPrefix(agent.id.uuidString + "/") }
+        workingTurns = workingTurns.filter { $0.value.agentID != agent.id }
+        if pendingBots.contains(where: { $0.hostID == agent.id }) {
+            pendingBots.removeAll { $0.hostID == agent.id }
+            savePendingBots()
+        }
+        expandedAgents.remove(agent.id)
+        for s in agent.allSessions { notifier?.clear(id: "\(agent.id)/\(s.id)") }
         secrets.removeKey(for: agent.id)
         if let url = store.avatarURL(for: agent.id) { try? FileManager.default.removeItem(at: url) }
         agents.removeAll { $0.id == agent.id }
@@ -513,8 +571,70 @@ public final class AppModel {
             forgetGateway(id)
             discoveredHosts.remove(agent.account.endpoint.baseURL.absoluteString)
         }
-        if selection?.agentID == agent.id { selection = agents.first.map { .agent($0.id) } }
+    }
+
+    // MARK: Servers
+
+    /// The Hermes servers Cohort is connected to, in the order they were added.
+    public var servers: [HermesServer] {
+        var found: [HermesServer] = []
+        for agent in agents {
+            let id = HermesServer.id(of: agent.account)
+            if let i = found.firstIndex(where: { $0.id == id }) { found[i].agents.append(agent) }
+            else { found.append(HermesServer(id: id, baseURL: agent.account.endpoint.baseURL, signIn: agent.account.signIn, agents: [agent])) }
+        }
+        return found
+    }
+
+    /// What a server last said about itself.
+    public func status(of server: HermesServer) -> GatewayStatus? { server.signIn.flatMap { serverStatus[$0.id] } }
+
+    /// Ask every server how it's doing.
+    public func refreshServerStatus() async {
+        await withTaskGroup(of: Void.self) { group in
+            for (id, g) in gateways {
+                group.addTask {
+                    guard let status = await g.serverStatus() else { return }
+                    await self.keep(status, for: id)
+                }
+            }
+        }
+    }
+
+    private func keep(_ status: GatewayStatus, for id: UUID) {
+        if gateways[id] != nil, serverStatus[id] != status { serverStatus[id] = status }
+    }
+
+    /// Log out of a server (or, with API keys, disconnect from it): end this Mac's session and forget
+    /// its bots. Nothing on the server is deleted.
+    public func logOut(of server: HermesServer) {
+        let leaving = agents.filter { HermesServer.id(of: $0.account) == server.id }
+        for agent in leaving { forget(agent) }
+        // Connecting again brings back everything, also bots that were hidden.
+        showHidden(at: server.baseURL)
+        if let id = selection?.agentID, leaving.contains(where: { $0.id == id }) {
+            selection = (pinnedAgents.first ?? otherAgents.first).map { .agent($0.id) }
+        }
         persist()
+        updateBadge()
+    }
+
+    /// How many of a server's bots were removed from Cohort.
+    public func hiddenBots(on server: HermesServer) -> Int {
+        dismissedProfiles.count { $0.hasPrefix(server.baseURL.absoluteString + "|") }
+    }
+
+    private func showHidden(at base: URL) {
+        dismissedProfiles = dismissedProfiles.filter { !$0.hasPrefix(base.absoluteString + "|") }
+        defaults.set(Array(dismissedProfiles), forKey: "dismissedProfiles")
+        discoveredHosts.remove(base.absoluteString)
+    }
+
+    /// Bring back the bots that were removed from Cohort.
+    public func restoreHiddenBots(on server: HermesServer) async {
+        guard let agent = server.agents.first(where: { $0.connection == .connected }) else { return }
+        showHidden(at: server.baseURL)
+        await discoverSiblings(of: agent)
     }
 
     public func togglePin(_ agent: AgentState) {
@@ -845,6 +965,7 @@ public final class AppModel {
     }
 
     func runStarted(_ run: PendingRun) {
+        guard agent(run.agentID) != nil else { return }
         pendingRuns.removeAll { $0.runID == run.runID }
         pendingRuns.append(run)
         followedRuns.insert(run.runID)
@@ -882,6 +1003,7 @@ public final class AppModel {
     /// Called when a turn finishes — refresh previews and promote the draft into the list.
     func turnFinished(_ c: ConversationState, replied: Bool = false) async {
         workingTurns[ObjectIdentifier(c)] = nil
+        guard agent(c.agent.id) != nil else { return }   // logged out meanwhile
         let key = c.sessionID.map { "\(c.agent.id.uuidString)/\($0)" }
         if let key { settling.insert(key) }
         await refresh(c.agent)
@@ -979,7 +1101,7 @@ public final class AppModel {
     }
 
     private func notify(_ agent: AgentState, sessionID: String, text: String) {
-        guard appearance.notifications, !isViewing(agent, sessionID: sessionID) else { return }
+        guard appearance.notifications, self.agent(agent.id) != nil, !isViewing(agent, sessionID: sessionID) else { return }
         let body = MessageContent.preview(text)
         notifier?.post(id: "\(agent.id)/\(sessionID)", title: agent.displayName,
                        body: appearance.hidePersonalInfo ? "New message" : String(body.prefix(240)),

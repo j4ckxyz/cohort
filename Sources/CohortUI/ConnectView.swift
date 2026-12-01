@@ -45,7 +45,7 @@ public final class ConnectAttempt {
     }
 }
 
-/// The fields of a sign-in, shared by the first-run screen and the "Add Agent" sheet.
+/// The fields of a sign-in, shared by the first-run screen and the "Add Server" sheet.
 private struct ConnectFields: View {
     @Bindable var attempt: ConnectAttempt
 
@@ -56,6 +56,7 @@ private struct ConnectFields: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
+        .frame(maxWidth: .infinity)
         switch attempt.method {
         case .password:
             TextField("Server", text: $attempt.address, prompt: Text("my-server.tailnet.ts.net"))
@@ -86,40 +87,51 @@ private struct ConnectFields: View {
     }
 }
 
-/// The "Add Agent" sheet's form.
+/// The "Add Server" sheet's form.
 struct ConnectForm: View {
     @Environment(AppModel.self) private var model
     var onDone: () -> Void
     @State var attempt = ConnectAttempt()
+    @State private var helping = false
 
+    // Laid out by hand: a sheet's toolbar leaves out the help button and indents the title.
     var body: some View {
-        Form {
-            Section {
-                ConnectFields(attempt: attempt)
-            } footer: {
-                VStack(alignment: .leading, spacing: 8) {
-                    ConnectFields.note(for: attempt.method).foregroundStyle(.secondary)
-                    if let error = attempt.error { ErrorCallout(error: error) }
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Add Server").font(.title3.bold())
+                .accessibilityAddTraits(.isHeader)
+                .padding([.horizontal, .top], 20)
+            Form {
+                Section {
+                    ConnectFields(attempt: attempt)
+                } footer: {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ConnectFields.note(for: attempt.method).foregroundStyle(.secondary)
+                        if let error = attempt.error { ErrorCallout(error: error) }
+                    }
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .font(.callout)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-        }
-        .formStyle(.grouped)
-        .disabled(attempt.busy)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: onDone) }
-            ToolbarItem(placement: .confirmationAction) {
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            .fixedSize(horizontal: false, vertical: true)
+            .disabled(attempt.busy)
+            HStack(spacing: 8) {
+                HelpLink { helping = true }
+                    .help("How to set up Hermes for Cohort")
+                Spacer()
+                Button("Cancel", role: .cancel, action: onDone)
+                    .keyboardShortcut(.cancelAction)
                 Button { attempt.connect(model, done: onDone) } label: {
-                    if attempt.busy { ProgressView().controlSize(.small) } else { Text("Add") }
+                    if attempt.busy { ProgressView().controlSize(.small) } else { Text(attempt.method == .password ? "Sign In" : "Connect") }
                 }
+                .keyboardShortcut(.defaultAction)
                 .disabled(!attempt.isReady)
             }
-            ToolbarItem(placement: .primaryAction) {
-                Button { model.presentingHelp = true } label: { Image(systemName: "questionmark") }
-                    .help("How to set up Hermes for Cohort")
-            }
+            .padding([.horizontal, .bottom], 20)
         }
+        .frame(width: 480)
+        .sheet(isPresented: $helping) { HelpView() }
     }
 }
 
@@ -268,7 +280,7 @@ struct ErrorCallout: View {
     }
 }
 
-/// The "Add Agent" form with something in it, for screenshots.
+/// The "Add Server" form with something in it, for screenshots.
 public struct ConnectPreview: View {
     @State private var attempt: ConnectAttempt
 
@@ -281,19 +293,15 @@ public struct ConnectPreview: View {
     }
 
     public var body: some View {
-        NavigationStack { ConnectForm(onDone: {}, attempt: attempt).navigationTitle("Add Agent") }
+        ConnectForm(onDone: {}, attempt: attempt)
     }
 }
 
-struct AddAgentSheet: View {
+struct AddServerSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            ConnectForm(onDone: { dismiss() })
-                .navigationTitle("Add Agent")
-        }
-        .frame(width: 480, height: 380)
+        ConnectForm(onDone: { dismiss() })
     }
 }
 
@@ -304,11 +312,11 @@ public enum SetupHelp {
     public static let agentPrompt = """
     I want to connect the Cohort Mac app to you. It signs in to the Hermes gateway's web listener with a username and password, the same way a browser does. Please set it up and report back:
 
-    1. Check what is already running: `curl -s http://127.0.0.1:9119/api/status` (try other ports if that isn't it). If "auth_required" is true and "auth_providers" includes "basic", the sign-in exists: skip to step 4.
-    2. Otherwise set a username and password with `hermes dashboard password --username <name> --password-stdin`. Ask me to choose the password, or make a strong one and tell me where I can read it. Don't paste it into chat unless I ask.
-    3. Restart what serves the web listener (`hermes gateway restart`, or the `hermes dashboard` / `hermes serve` service) so it loads the password. It needs a bind address other than 127.0.0.1 (for example --host with this machine's Tailscale IP), because Hermes only asks for a sign-in there.
-    4. Make it reachable from my Mac WITHOUT exposing it to the public internet. If Tailscale is installed, use `tailscale serve --bg --https=443 http://<that address>:<port>`. Otherwise tell me the options (LAN address, SSH tunnel) and wait for my choice.
-    5. Verify from that address: `curl -s https://<this-machine>/api/status` has "auth_required": true and "basic" in "auth_providers".
+    1. Check whether a sign-in already exists: `curl -s http://127.0.0.1:9120/api/status` (the gateway's Webapp) and `curl -s http://127.0.0.1:9119/api/status` (the dashboard). If one has "auth_required": true and "basic" in "auth_providers", and I can already reach it from my Mac, do only the secret check in step 2 (restarting the gateway if you had to make one), then go to step 5.
+    2. If there is no password yet, set one with `hermes dashboard password --username <name> --password-stdin`. Ask me to choose it, or make a strong one and tell me where I can read it. Don't paste it into chat unless I ask. Either way, check that `dashboard.basic_auth.secret` (or HERMES_DASHBOARD_BASIC_AUTH_SECRET) holds a random value, and make one if it's blank, without showing it to me. With none, every gateway restart and plugin reload signs me out. The gateway reads it only when it starts.
+    3. Turn on the gateway's Webapp, which needs a sign-in as soon as it has a public address: `hermes config set webapp.public_url https://<address>` and `hermes config set webapp.enabled true`. With Tailscale, <address> is this machine's full name (`tailscale status --json`, Self.DNSName). If something else is already served there, add a free port, such as :9443. Without Tailscale, tell me the options (LAN address, reverse proxy) and wait for my choice. Never expose it to the public internet. Cohort doesn't need the Webapp's page to be built.
+    4. `hermes gateway restart` when no work is in progress. With Tailscale: `tailscale serve --bg --https=443 http://127.0.0.1:9120` (or the port chosen above).
+    5. Verify: `curl -s https://<address>/api/status` has "auth_required": true and "basic" in "auth_providers".
     6. Reply with the server address and username to enter in Cohort.
 
     If something else already uses one of these ports or addresses, or if a step would interrupt work in progress, ask me first.
@@ -328,7 +336,7 @@ public struct HelpView: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("You’ll need").font(.headline)
-                        Label("The address you open Hermes at, reachable from this Mac. Tailscale Serve keeps it private", systemImage: "network")
+                        Label("An address for it that this Mac can reach. Tailscale Serve keeps it private", systemImage: "network")
                         Label("A username and password. `hermes dashboard password` on the server sets them", systemImage: "person.badge.key")
                         Label("Hermes 0.23 or later", systemImage: "arrow.down.circle")
                     }
@@ -364,6 +372,7 @@ public struct HelpView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Common errors").font(.headline)
                         LabeledContent("“The username or password was rejected”") { Text("After about ten tries in a minute the server makes you wait, even with the right password.") }
+                        LabeledContent("“Session ended”, again and again") { Text("The server has no fixed signing key. Set `dashboard.basic_auth.secret` there to a random value and restart the gateway once.") }
                         LabeledContent("“This address takes an API key”") { Text("That’s the API server. Enter the address you open in a browser, or choose API Key.") }
                         LabeledContent("“This address takes a username and password”") { Text("Choose Username & Password, or use the API server’s port for a key.") }
                         LabeledContent("“API key was rejected”") { Text("Named profiles don’t accept the default key. Each needs its own, and new profiles have none.") }

@@ -53,7 +53,7 @@ downloaded copy macOS says it can't check it. Go to *System Settings ▸ Privacy
 **Open Anyway**. The Terminal install doesn't hit this: files fetched with `curl` aren't quarantined.
 
 **Updates are automatic.** Cohort checks GitHub once a day and installs new versions when you quit it.
-Change that, or check now, in *Settings ▸ General ▸ Software Update* (or *Cohort ▸ Check for Updates…*).
+Change that, or check now, in *Settings ▸ General* (or *Cohort ▸ Check for Updates…*).
 
 You'll also need a Hermes agent you can [sign in to](#connect-to-hermes). Cohort is tested with Hermes 0.23.5.
 
@@ -114,18 +114,27 @@ exposing it to the internet (Tailscale Serve if you have it), and tells you what
 <details>
 <summary>Doing it by hand</summary>
 
-On the machine running Hermes, choose a username and password, then start the dashboard (or
-`hermes serve`) on an address other than `127.0.0.1`: Hermes only asks for a sign-in there.
+Hermes out of the box has no password and only listens to its own machine. Five commands on the machine
+running it change that. Here, with Tailscale (`my-server.tailnet.ts.net` is the machine's Tailscale name):
 
 ```sh
 hermes dashboard password --username you
-hermes dashboard --no-open --host "$(tailscale ip -4)"     # port 9119
+hermes config set webapp.public_url https://my-server.tailnet.ts.net
+hermes config set webapp.enabled true
+hermes gateway restart
+tailscale serve --bg --https=443 http://127.0.0.1:9120
 ```
 
-To reach it privately over HTTPS, `tailscale serve --bg --https=443 http://<that address>:9119` works well.
-Check it from your Mac: `https://<your-machine>/api/status` should say `"auth_required": true`. The gateway's
-own web listener (`hermes gateway migrate --backends`) works the same way. Keep either off the public
-internet: whoever signs in can change your server's settings.
+That turns on the gateway's own web listener. It asks for a sign-in because it has a public address, and
+Cohort doesn't need its web page to be built. To check, `https://my-server.tailnet.ts.net/api/status` should say
+`"auth_required": true`. If you already open the Hermes dashboard (`hermes dashboard`) in a browser with a
+username and password, that address works too, with nothing to change.
+
+If you set the password some other way (in `.env`, say), also give `dashboard.basic_auth.secret` a random value.
+Without one, Hermes signs everyone out at every gateway restart and plugin reload. It's read at startup, so
+restart the gateway once after adding it.
+
+Keep either address off the public internet: whoever signs in can change your server's settings.
 </details>
 
 <details>

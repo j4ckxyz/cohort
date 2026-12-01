@@ -9,6 +9,26 @@ public struct GatewayProfile: Sendable, Hashable {
     public var isParked: Bool
 }
 
+/// How a server says it's doing.
+public struct GatewayStatus: Sendable, Hashable {
+    public var version: String?
+    /// The day that version was released, e.g. "2026.9.24".
+    public var releaseDate: String?
+    /// The part of Hermes that runs Discord, Telegram and the routines.
+    public var isRunning: Bool?
+    /// Chat platforms (Discord, Telegram…) set up there, and how many are connected.
+    public var platforms: Int?
+    public var connectedPlatforms: Int?
+
+    init(_ json: JSONValue) {
+        version = json["version"].stringValue
+        releaseDate = json["release_date"].stringValue
+        isRunning = json["gateway_running"].boolValue
+        connectedPlatforms = json["components"]["platforms"]["connected"].intValue
+        platforms = json["components"]["platforms"]["configured"].intValue
+    }
+}
+
 /// A refusal from the gateway's JSON-RPC.
 struct GatewayRefusal: Error, Sendable {
     var code: Int
@@ -173,19 +193,19 @@ public actor GatewayConnection {
         }
     }
 
-    /// Take on renewed cookies. The server may also clear them (an ended session), which isn't
-    /// taken at face value: only a 401 ends the sign-in, and then the saved ones are no use anyway.
+    /// Take on renewed cookies. When the server clears them (a refusal does), they're kept: some
+    /// refusals pass, and then the sign-in carries on without asking for the password.
     private func adopt(_ response: HTTPURLResponse) {
         if let s = response.value(forHTTPHeaderField: "Date"), let date = Self.httpDate.date(from: s) { clockOffset = date.timeIntervalSinceNow }
         guard !signedOut, let headers = response.allHeaderFields as? [String: String], let url = response.url else { return }
         var new = cookies
         for c in HTTPCookie.cookies(withResponseHeaderFields: headers, for: url) where c.name.contains("hermes_") {
             let value = c.value.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-            if value.isEmpty || (c.expiresDate.map { $0 <= .now } ?? false) { new[c.name] = nil } else { new[c.name] = value }
+            if !value.isEmpty, c.expiresDate.map({ $0 > .now }) ?? true { new[c.name] = value }
         }
         guard new != cookies else { return }
         cookies = new
-        if !new.isEmpty { onCookies(new) }
+        onCookies(new)
     }
 
     private static let httpDate: DateFormatter = {
@@ -199,13 +219,20 @@ public actor GatewayConnection {
     func request(_ method: String, _ path: String, query: [URLQueryItem] = [], body: JSONValue? = nil,
                  timeout: TimeInterval? = nil) async throws -> Data {
         guard !cookies.isEmpty else { throw HermesError.signInExpired }
-        let (status, data, response) = try await raw(method, path, query: query, body: body, timeout: timeout)
+        var (status, data, response) = try await raw(method, path, query: query, body: body, timeout: timeout)
+        if Self.refused(status, response) {
+            // A refused request wasn't carried out, so it's safe to repeat. One more try tells a moment's
+            // refusal from a session that has ended. Hermes ends them all when it changes its signing key:
+            // with none set, at every restart and every plugin reload (0.23.5).
+            try await Task.sleep(for: Self.refusalPause)
+            guard !signedOut else { throw HermesError.signInExpired }
+            (status, data, response) = try await raw(method, path, query: query, body: body, timeout: timeout)
+        }
         guard !(200..<300).contains(status) else { return data }
         let (message, code) = HermesClient.errorMessage(data)
         switch status {
-        case 401: throw HermesError.signInExpired
+        case _ where Self.refused(status, response): throw HermesError.signInExpired
         case 300..<400:
-            if response.value(forHTTPHeaderField: "Location")?.contains("/login") == true { throw HermesError.signInExpired }
             throw HermesError.notHermes(detail: "It redirected to \(response.value(forHTTPHeaderField: "Location") ?? "another address").")
         case 403: throw HermesError.forbidden(message)
         case 429: throw HermesError.rateLimited(retryAfter: response.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init))
@@ -213,6 +240,12 @@ public actor GatewayConnection {
             throw HermesError.unreachable(host: host, reason: "A proxy (such as Tailscale Serve or nginx) answered with HTTP \(status), but the Hermes gateway behind it isn’t responding.")
         default: throw HermesError.server(status: status, message: message, code: code)
         }
+    }
+
+    static let refusalPause: Duration = .milliseconds(700)
+
+    private static func refused(_ status: Int, _ response: HTTPURLResponse) -> Bool {
+        status == 401 || ((300..<400).contains(status) && response.value(forHTTPHeaderField: "Location")?.contains("/login") == true)
     }
 
     func json(_ method: String, _ path: String, query: [URLQueryItem] = [], body: JSONValue? = nil,
@@ -229,6 +262,12 @@ public actor GatewayConnection {
     private func status() async -> JSONValue {
         guard let (status, data, _) = try? await raw("GET", "/api/status", timeout: 15), status == 200 else { return .null }
         return JSONValue(any: try? JSONSerialization.jsonObject(with: data))
+    }
+
+    /// Nil while the server can't be reached.
+    public func serverStatus() async -> GatewayStatus? {
+        let json = await status()
+        return json == .null ? nil : GatewayStatus(json)
     }
 
     /// The bots, and Hermes' version. Asked once for all the bots that connect at the same moment.
@@ -277,7 +316,7 @@ public actor GatewayConnection {
         return try await task.value
     }
 
-    private func open() async throws -> Int {
+    private func open(again: Bool = true) async throws -> Int {
         guard let ticket = try await json("POST", "/api/auth/ws-ticket", timeout: 20)["ticket"].stringValue else {
             throw HermesError.incompatibleVersion(serverVersion: nil, reason: "It doesn’t offer the connection Cohort uses.")
         }
@@ -297,7 +336,15 @@ public actor GatewayConnection {
         } catch {
             ws.cancel()
             let status = (ws.response as? HTTPURLResponse)?.statusCode
-            if status == 401 || status == 403 { throw HermesError.forbidden("The gateway refused the live connection (HTTP \(status!)).") }
+            if status == 401 || status == 403 {
+                // Tickets don't outlive the process that gave them: if the gateway restarted in between,
+                // a new one works, or says the session has ended.
+                if again, !signedOut {
+                    try await Task.sleep(for: Self.refusalPause)
+                    return try await open(again: false)
+                }
+                throw HermesError.forbidden("The gateway refused the live connection (HTTP \(status!)).")
+            }
             throw (error as? URLError).map { HermesError.from($0, host: host) }
                 ?? HermesError.unreachable(host: host, reason: "The live connection couldn’t be opened.")
         }

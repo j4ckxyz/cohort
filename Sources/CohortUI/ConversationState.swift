@@ -727,6 +727,12 @@ public final class ConversationState {
         if !submitting { sendTask?.cancel() }
     }
 
+    /// Stop following a reply without stopping it: its bot is being removed from this Mac.
+    func abandon() {
+        sendTask?.cancel()
+        prompts = []
+    }
+
     // MARK: While the agent works
 
     /// The agent is mid-run and takes extra guidance.

@@ -79,19 +79,20 @@ private struct AgentInspector: View {
             }
 
             Section("Server") {
-                LabeledContent("Address") { Text(agent.account.endpoint.displayHost).textSelection(.enabled).privacySensitive() }
+                LabeledContent("Address") { HideableText(agent.account.endpoint.displayHost) }
                 LabeledContent("Profile", value: agent.account.endpoint.profile ?? "default")
                 if let s = agent.server {
                     LabeledContent("Hermes", value: s.version ?? "Unknown")
                     LabeledContent("Model ID", value: s.agentModelName)
                     if let signIn = agent.account.signIn, s.gateway != nil {
-                        LabeledContent("Signed in as") { Text(signIn.username).privacySensitive() }
+                        LabeledContent("Signed in as") { HideableText(signIn.username) }
                         LabeledContent("Connection", value: "Gateway")
                     } else {
                         LabeledContent("Connection", value: "API key")
                         LabeledContent("API Level", value: tierName(s.tier))
                     }
                 }
+                Button("Server Settings…") { SettingsWindowController.show(tab: .servers, model: model) }
             }
         }
         .formStyle(.grouped)

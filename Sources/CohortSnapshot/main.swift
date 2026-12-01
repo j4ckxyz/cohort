@@ -210,7 +210,9 @@ func run() async {
         await render("18-settings-appearance", SettingsView(tab: .appearance), model: a, size: CGSize(width: 720, height: 640))
         a.appearance.bubbleColor = .accent
         a.appearance.background = .none
-        await render("19-settings-advanced", SettingsView(tab: .advanced), model: a, size: CGSize(width: 720, height: 520))
+        await render("19-settings-servers-key", SettingsView(tab: .servers), model: a, size: CGSize(width: 720, height: 560))
+        await render("19b-settings-general", SettingsView(tab: .general), model: a, size: CGSize(width: 720, height: 560))
+        await render("19c-settings-privacy", SettingsView(tab: .privacy), model: a, size: CGSize(width: 720, height: 420))
         await render("20-new-bot-sheet", NewBotSheet(name: "Research Assistant"), model: a, size: CGSize(width: 500, height: 420))
 
         // Create a bot against the mock: the sheet's job ends once the agent has been asked; the
@@ -499,7 +501,20 @@ func run() async {
         await render("63-gateway", RootView(), model: g, size: mainSize)
         await render("64-gateway-inspector", RootView(), model: g, size: CGSize(width: 1180, height: 1100))
         await render("65-gateway-new-bot", NewBotSheet(name: "Research Assistant"), model: g, size: CGSize(width: 500, height: 420))
+        await render("67-settings-servers", SettingsView(tab: .servers), model: g, size: CGSize(width: 720, height: 560))
+        await render("67b-settings-servers-dark", SettingsView(tab: .servers), model: g, size: CGSize(width: 720, height: 560), dark: true)
+        g.appearance.hidePersonalInfo = true
+        await render("67c-settings-servers-private", SettingsView(tab: .servers), model: g, size: CGSize(width: 720, height: 560))
+        g.appearance.hidePersonalInfo = false
+        if let mockURL, let base = try? HermesEndpoint.parse(mockURL) {
+            g.addAgentUnverified(endpoint: base, apiKey: "mock-default-key-0001")
+            await g.connectAll()
+            await render("68-two-servers", RootView(), model: g, size: mainSize)
+            await render("68b-settings-two-servers", SettingsView(tab: .servers), model: g, size: CGSize(width: 720, height: 1000))
+            if let key = g.servers.first(where: { $0.signIn == nil }) { g.logOut(of: key) }
+        }
         for a in g.agents { a.connection = .failed(.signInExpired) }
+        await render("69-settings-signed-out", SettingsView(tab: .servers), model: g, size: CGSize(width: 720, height: 560))
         await render("66-signed-out", RootView(), model: g, size: mainSize)
     }
 

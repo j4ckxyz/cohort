@@ -21,8 +21,14 @@ Both are a `HermesTransport`; the app above it doesn't know which it has. Sectio
 keeps those, not the password, where it keeps API keys. It renews them, and when the server no longer takes
 them every bot on that server shows a sign-in form; what you were typing stays. Each WebSocket (`/api/ws`)
 opens with a single-use ticket from `/api/auth/ws-ticket`, passed as a subprotocol, so no secret goes in a URL.
-Removing a server's last bot signs out. About ten wrong passwords in a minute make the server refuse even the
-right one for a while (429).
+Removing a server's last bot signs out, which ends only this Mac's session. About ten wrong passwords in a
+minute make the server refuse even the right one for a while (429).
+
+A dropped socket or a refused connection means the gateway is away: Cohort redials after 1, 2, 4… seconds (a
+minute at most) and picks up the turns it was following. A ticket refused at the socket gets one more try, as
+tickets don't outlive the gateway process. Only a request refused twice counts as the end of the session. With
+no `dashboard.basic_auth.secret`, Hermes makes a new signing key at every restart and plugin reload, which ends
+every session.
 
 Signing in to a server whose bots you'd connected with API keys converts them in place, keeping pins and
 drafts, after checking that both addresses list the same chats.
@@ -85,7 +91,7 @@ has no profile list and its sessions carry no profile field, so Cohort discovers
    profile only accepts the `API_SERVER_KEY` in `~/.hermes/profiles/<name>/.env`. New profiles have none,
    and a newly written key works immediately without a restart.
 
-Removing a bot hides it from discovery. Adding it again via *Settings ▸ Advanced ▸ Connect Manually…* brings
+Removing a bot hides it from discovery. **Show Again**, in its server's list of bots (*Settings ▸ Servers*), brings
 it back. Profile avatars live only on the gateway JSON-RPC surface (`profiles.get_asset`), which needs a
 dashboard token, so Cohort generates a glass mascot in the profile's Hermes colour: the same
 `hash*31 → hue, HSL 68%/58%` formula the Hermes desktop app uses, with violet `#8b5cf6` for `default`. A
@@ -96,6 +102,17 @@ colour picked in Hermes (`profile.yaml ui_meta`) also needs that dashboard token
 has no create endpoint, so the agent does the work. The sheet closes as soon as the agent has been asked.
 The bot shows in the sidebar as "Setting up…" (click it to watch the chat) until `/p/<name>/health` answers,
 then it connects. Setup runs on the server, so you can keep working or quit Cohort meanwhile.
+
+## Servers
+
+*Settings ▸ Servers* shows each server Cohort is connected to: its address and Hermes version, how you're
+signed in, and its chats, routines, messaging apps and bots. The server's own part comes from `/api/status`,
+read while the pane is open. **Add Server…** (also in the File menu) connects another one. With several, the
+sidebar groups bots by server, since each has its own "Hermes".
+
+**Log Out…** ends this Mac's session on the server (`/auth/logout`), and forgets it and that server's bots
+here, with the names and pictures you gave them. Nothing on the server is deleted. With an API key there's no
+session to end, so there it's **Remove Server…**, which forgets the keys.
 
 ## Background replies
 
@@ -153,7 +170,7 @@ load 200 at a time, with **Load Earlier** for longer chats.
 - **Inline media.** Image links and `![…](…)` images show inline. Direct `.mp4/.mov` links play in AVKit's
   player. YouTube links get a card (title via oEmbed) that plays YouTube's privacy-enhanced embed when you
   press play. Nothing is fetched from the web until you click it, and link icons are off, because a
-  prompt-injected agent could leak data through a URL. *Settings ▸ General ▸ Links & Media* loads both
+  prompt-injected agent could leak data through a URL. *Settings ▸ Privacy* loads both
   automatically.
 - **Text.** Code blocks are highlighted and tables laid out, scrolling sideways when they're wide. LaTeX and
   Mermaid show as code.

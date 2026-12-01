@@ -35,7 +35,7 @@ EPOCH = uuid.uuid4().hex
 FILES = {}          # path -> (mime, base64)
 PROFILES = {}       # name -> {"chats": {id: Chat}, "jobs": []}
 ROW = [0]
-CFG = {"parked": []}
+CFG = {"parked": [], "refuse": 0, "lose_tickets": 0}
 
 
 def now():
@@ -357,12 +357,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.out({"ok": True}, headers=[("Set-Cookie", "hermes_session_at=%s; Path=/; HttpOnly; Max-Age=43200" % token),
                                                    ("Set-Cookie", "hermes_session_rt=%s; Path=/; HttpOnly; Max-Age=2592000" % token)])
         if path == "/api/status":
-            return self.out({"version": "0.23.5", "auth_required": True, "auth_providers": ["basic"], "profiles": list(PROFILES), "parked_profiles": CFG["parked"]})
+            return self.out({"version": "0.23.5", "release_date": "2026.9.24", "gateway_running": True,
+                             "components": {"platforms": {"status": "ok", "configured": 2, "connected": 2}}, "auth_required": True, "auth_providers": ["basic"], "profiles": list(PROFILES), "parked_profiles": CFG["parked"]})
         if path == "/_mock/set":
             CFG.update(data)
             return self.out({})
         if path == "/api/ws":
             ticket = (self.headers.get("Sec-WebSocket-Protocol") or "").split("hermes-gateway-ticket.")[-1]
+            if CFG["lose_tickets"] > 0:     # as if the gateway had restarted since it gave them
+                CFG["lose_tickets"] -= 1
+                TICKETS.clear()
             if ticket not in TICKETS:
                 return self.out({"detail": "bad ticket"}, 403)
             TICKETS.discard(ticket)
@@ -375,6 +379,10 @@ class Handler(BaseHTTPRequestHandler):
             return Socket(self).serve()
         if not path.startswith(("/api/", "/auth/")):
             return self.out({"detail": "Not Found"}, 404)
+        if CFG["refuse"] > 0:
+            CFG["refuse"] -= 1
+            return self.out({"error": "unauthenticated", "reason": "invalid_or_expired_session"}, 401,
+                            headers=[("Set-Cookie", "hermes_session_%s=; Path=/; HttpOnly; Max-Age=0" % k) for k in ("at", "rt")])
         if not self.signed_in():
             return self.out({"detail": "Unauthorized"}, 401)
         with LOCK:
