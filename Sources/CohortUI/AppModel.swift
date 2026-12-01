@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import HermesKit
 import Observation
@@ -67,6 +68,8 @@ public final class AgentState: Identifiable {
     public var customAvatar: NSImage?
     /// A new chat that has not been sent yet (or is mid-first-turn).
     var draft: ConversationState?
+    /// A draft you were typing when a message sent from somewhere else took its place.
+    @ObservationIgnored var heldDraft: ConversationState?
     /// The draft wasn't asked for (there was nothing else to show), so a real chat may replace it.
     @ObservationIgnored var draftIsPlaceholder = false
     /// Sources that returned conversations last time; nil until the first full probe.
@@ -75,6 +78,9 @@ public final class AgentState: Identifiable {
     public internal(set) var modelOptions: ModelOptions?
     public internal(set) var skills: [HermesSkill]?
     public internal(set) var toolsets: [HermesToolset]?
+    /// What can be run by typing `/name`; nil until asked, empty where the server runs none.
+    public internal(set) var commands: [SlashCommand]?
+    @ObservationIgnored var commandsLoaded = Date.distantPast
     /// Counts connection attempts, so a slow one can't overwrite the result of a newer one.
     @ObservationIgnored var attempt = 0
 
@@ -100,6 +106,8 @@ public final class AgentState: Identifiable {
         account.signIn = signIn
         client = GatewayClient(connection: connection, profile: endpoint.profile)
         server = nil
+        commands = nil
+        commandsLoaded = .distantPast
         attempt += 1
         self.connection = .idle
     }
@@ -166,7 +174,11 @@ public final class AgentState: Identifiable {
 public final class AppModel {
     public var agents: [AgentState] = []
     public var selection: SidebarItem? {
-        didSet { if selection != oldValue { shownChats.removeAll() } }
+        didSet {
+            guard selection != oldValue else { return }
+            shownChats.removeAll()
+            if let selection, let data = try? JSONEncoder().encode(selection) { defaults.set(data, forKey: "selection") }
+        }
     }
     /// Something went wrong that isn't about the chat on screen.
     public var alert: AppAlert?
@@ -224,9 +236,17 @@ public final class AppModel {
     @ObservationIgnored private var removedChats: [String: Date] = [:]
     /// Runs being followed since launch, so reconnecting doesn't follow them twice.
     @ObservationIgnored private var followedRuns: Set<String> = []
+    @ObservationIgnored private var sentAsCache: [String: String]?
+    /// The window a shortcut opens over other apps.
+    @ObservationIgnored public private(set) lazy var miniChat = MiniChat(model: self)
+    /// Brings the main window up, opening it if it's closed. Set by the app.
+    @ObservationIgnored public var showMainWindow: () -> Void = {}
     /// Chats whose turn from this Mac is just ending: nobody else is working in them.
     @ObservationIgnored private var settling: Set<String> = []
     @ObservationIgnored public var notifier: (any Notifier)?
+    /// Chats open in windows of their own.
+    @ObservationIgnored private var windowChats: [ConversationState] = []
+    @ObservationIgnored var mainWindowOpen = true
     /// Cohort is the frontmost app. Replaced in tests.
     @ObservationIgnored var isAppActive: () -> Bool = { NSApp?.isActive ?? true }
 
@@ -316,7 +336,7 @@ public final class AppModel {
         guard !q.isEmpty else { return list }
         return list.filter { a in
             a.displayName.localizedCaseInsensitiveContains(q)
-                || a.conversations.contains { ($0.title ?? "").localizedCaseInsensitiveContains(q) || ($0.preview ?? "").localizedCaseInsensitiveContains(q) }
+                || a.conversations.contains { Self.matches($0, q) }
         }
     }
 
@@ -759,7 +779,7 @@ public final class AppModel {
         refreshTask = Task {
             await connectAll()
             for id in gateways.keys { listen(id) }
-            if selection == nil, let first = pinnedAgents.first ?? otherAgents.first { selection = .agent(first.id) }
+            if selection == nil { selection = lastSelection ?? (pinnedAgents.first ?? otherAgents.first).map { .agent($0.id) } }
             for bot in pendingBots where bot.failure == nil { watch(bot) }
             for agent in agents where agent.server != nil { scanSourcesIfNeeded(agent) }
             var lastFull = Date(), lastGateway = Date()
@@ -820,9 +840,69 @@ public final class AppModel {
         updateBadge()
     }
 
-    /// The conversation currently on screen.
+    /// The conversation is on screen, in the main window or one of its own.
     func isDisplayed(_ c: ConversationState) -> Bool {
-        conversation(for: selection) === c
+        (mainWindowOpen && conversation(for: selection) === c) || windowChats.contains { $0 === c }
+    }
+
+    private var displayed: [ConversationState] {
+        (mainWindowOpen ? [conversation(for: selection)].compactMap(\.self) : []) + windowChats
+    }
+
+    func windowOpened(_ c: ConversationState) { windowChats.append(c) }
+
+    func windowClosed(_ c: ConversationState) {
+        if let i = windowChats.firstIndex(where: { $0 === c }) { windowChats.remove(at: i) }
+    }
+
+    /// Archived or deleted from here.
+    func wasRemoved(_ agent: AgentState, sessionID: String) -> Bool {
+        // The list first: it's what views watch, and what changes when a chat goes.
+        !agent.allSessions.contains { $0.id == sessionID } && removedChats["\(agent.id)/\(sessionID)"] != nil
+    }
+
+    /// What was open when Cohort last quit, if it's still there.
+    var lastSelection: SidebarItem? {
+        guard let data = defaults.data(forKey: "selection"), let item = try? JSONDecoder().decode(SidebarItem.self, from: data),
+              let agent = agent(item.agentID) else { return nil }
+        if case .session(_, let id) = item, !agent.allSessions.contains(where: { $0.id == id }) { return .agent(agent.id) }
+        return item
+    }
+
+    // MARK: The sidebar
+
+    var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    /// A bot's chats as the sidebar lists them.
+    func sidebarChats(_ agent: AgentState) -> [HermesSession] {
+        let all = showAutomatedRuns
+            ? AgentState.pinnedFirst(agent.allSessions.sorted { ($0.activityDate ?? .distantPast) > ($1.activityDate ?? .distantPast) })
+            : agent.listedConversations
+        let q = searchText.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return all }
+        return all.filter { Self.matches($0, q) }
+    }
+
+    private static func matches(_ s: HermesSession, _ q: String) -> Bool {
+        (s.title ?? "").localizedCaseInsensitiveContains(q) || (s.preview ?? "").localizedCaseInsensitiveContains(q)
+    }
+
+    /// Step through the sidebar, from top to bottom and round again: the chats of bots that are open,
+    /// and the bots that aren't.
+    public func selectNextChat(_ by: Int) {
+        let items = (pinnedAgents + otherAgents).flatMap { agent -> [SidebarItem] in
+            guard expandedAgents.contains(agent.id) || isSearching else { return [.agent(agent.id)] }
+            let chats = sidebarChats(agent).prefix(30).map { SidebarItem.session(agent: agent.id, id: $0.id) }
+            return chats.isEmpty ? [.agent(agent.id)] : chats
+        }
+        guard !items.isEmpty else { return }
+        if let i = selection.flatMap(items.firstIndex) {
+            selection = items[(i + by + items.count) % items.count]
+        } else {
+            // On an open bot's own row: its first chat, or the one before it.
+            let i = items.firstIndex { $0.agentID == selection?.agentID } ?? 0
+            selection = items[by > 0 ? i : (i - 1 + items.count) % items.count]
+        }
     }
 
     // MARK: Rare sources
@@ -855,6 +935,11 @@ public final class AppModel {
         switch item {
         case .agent:
             let latest = agent.latest
+            if agent.draft == nil, let held = agent.heldDraft {
+                agent.draft = held
+                agent.draftIsPlaceholder = false
+                agent.heldDraft = nil
+            }
             if let draft = agent.draft {
                 guard agent.draftIsPlaceholder, draft.isDisposable, latest != nil else { return draft }
                 agent.draft = nil
@@ -899,6 +984,18 @@ public final class AppModel {
             newDraft(for: agent)
         }
         selection = .agent(agent.id)
+    }
+
+    /// A new chat that starts with `text`, leaving whatever you were typing elsewhere alone. If the bot
+    /// can't be reached, the text waits in the chat's message field.
+    @discardableResult
+    public func startChat(in agent: AgentState, sending text: String) -> ConversationState {
+        if let draft = agent.draft, draft.sessionID == nil, !draft.isDisposable, !draft.isBusy { agent.heldDraft = draft }
+        let chat = newDraft(for: agent)
+        selection = .agent(agent.id)
+        chat.draftText = text
+        chat.send()
+        return chat
     }
 
     /// A new chat with the same bot, holding what couldn't be sent in `c`.
@@ -1081,6 +1178,14 @@ public final class AppModel {
         defaults.set(try? JSONEncoder().encode(choice), forKey: "chatModel.\(agent.id)/\(sessionID)")
     }
 
+    func takenBack(_ agent: AgentState, sessionID: String) -> [[Double]] {
+        defaults.array(forKey: "takenBack.\(agent.id)/\(sessionID)") as? [[Double]] ?? []
+    }
+
+    func remember(takenBack cut: [Double], _ agent: AgentState, sessionID: String) {
+        defaults.set(takenBack(agent, sessionID: sessionID) + [cut], forKey: "takenBack.\(agent.id)/\(sessionID)")
+    }
+
     func loadModelOptions(_ agent: AgentState) async {
         guard agent.server?.canPickModel == true, agent.modelOptions == nil else { return }
         agent.modelOptions = try? await agent.client.modelOptions()
@@ -1092,12 +1197,51 @@ public final class AppModel {
         agent.toolsets = try? await agent.client.toolsets()
     }
 
+    /// Skills and plugins come and go, so look again now and then.
+    func loadCommands(_ agent: AgentState) async {
+        guard let server = agent.server else { return }
+        guard server.gateway != nil else {
+            if agent.commands == nil { agent.commands = [] }
+            return
+        }
+        guard Date.now.timeIntervalSince(agent.commandsLoaded) > 60 else { return }
+        agent.commandsLoaded = .now
+        do {
+            let found = try await agent.client.slashCommands()
+            if found != agent.commands { agent.commands = found }
+        } catch {
+            agent.commandsLoaded = .distantPast
+        }
+    }
+
+    /// Commands like /plan send a long prompt. Its bubble keeps saying what you typed, here on this Mac.
+    func remember(sent text: String, as display: String) {
+        var all = defaults.array(forKey: "sentAs") as? [[String]] ?? []
+        all.append([Self.sentKey(text), display])
+        defaults.set(Array(all.suffix(200)), forKey: "sentAs")
+        sentAsCache = nil
+    }
+
+    func sentAs(_ text: String) -> String? {
+        if sentAsCache == nil {
+            sentAsCache = Dictionary((defaults.array(forKey: "sentAs") as? [[String]] ?? []).filter { $0.count == 2 }.map { ($0[0], $0[1]) },
+                                     uniquingKeysWith: { _, new in new })
+        }
+        guard let known = sentAsCache, !known.isEmpty else { return nil }
+        return known[Self.sentKey(text)]
+    }
+
+    private static func sentKey(_ text: String) -> String {
+        let plain = text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(4_000)
+        return SHA256.hash(data: Data(plain.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     // MARK: Notifications
 
     /// You're looking at this chat right now.
     private func isViewing(_ agent: AgentState, sessionID: String) -> Bool {
-        guard isAppActive(), let c = conversation(for: selection) else { return false }
-        return c.agent === agent && c.sessionID == sessionID
+        guard isAppActive() else { return false }
+        return displayed.contains { $0.agent === agent && $0.sessionID == sessionID }
     }
 
     private func notify(_ agent: AgentState, sessionID: String, text: String) {
@@ -1325,7 +1469,7 @@ public final class AppModel {
 
     /// Cohort came to the front: whatever chat it shows is now being read.
     public func becameActive() {
-        if let c = conversation(for: selection), c.isLoaded { markSeenIfDisplayed(c) }
+        for c in displayed where c.isLoaded { markSeenIfDisplayed(c) }
     }
 
     func markSeen(_ agent: AgentState, sessionID: String) {

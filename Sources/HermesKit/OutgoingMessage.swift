@@ -2,7 +2,9 @@ import Foundation
 
 /// One user turn as Cohort sends it: text (which may carry inlined files) plus images.
 ///
-/// The Hermes API server has no file endpoint. Its session chat routes accept OpenAI-style content
+/// Over a gateway, files are put on the server first and the text says where (`SentFile`).
+///
+/// The API server has no file endpoint. Its session chat routes accept OpenAI-style content
 /// arrays with `image_url` parts (`data:image/…` URLs), and reject `file` parts. So images travel
 /// as parts, and documents Cohort can read travel as text inside `<attached_file>` blocks.
 public struct OutgoingMessage: Sendable, Hashable {

@@ -20,7 +20,14 @@ public final class MediaStore {
     private(set) var youTubeTitles: [String: (title: String, author: String?)] = [:]
 
     @ObservationIgnored private var requestedTitles: Set<String> = []
-    @ObservationIgnored private var requestedFiles: Set<String> = []
+    @ObservationIgnored private var fetches: [String: Task<Void, Never>] = [:]
+    /// Files that were asked for and didn't come.
+    private(set) var problems: [String: FileProblem] = [:]
+    /// Files being downloaded because someone clicked.
+    private(set) var downloading: Set<String> = []
+    /// Videos downloaded to play here.
+    private(set) var playable: [String: URL] = [:]
+    @ObservationIgnored private let filesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appending(path: "Files")
     @ObservationIgnored private let imageDir: URL?
     @ObservationIgnored private let capturedDir: URL?
     @ObservationIgnored private let session: URLSession = {
@@ -41,6 +48,7 @@ public final class MediaStore {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         loadCapturedIndex()
+        tidyFiles()
     }
 
     // MARK: Images
@@ -98,14 +106,113 @@ public final class MediaStore {
         } catch {}
     }
 
-    /// Get a picture from the server it's on, once per launch.
-    func fetch(path: String, host: String, from client: any HermesTransport) async {
-        let key = Self.key(host + "\u{0}" + path)
-        guard captured[key] == nil, !requestedFiles.contains(key) else { return }
-        requestedFiles.insert(key)
-        guard let url = await client.picture(atPath: path) else { return }
-        let (data, mime) = MessageContent.decodeDataURL(url)
-        if let data { capture(data, mime: mime, path: path, host: host) }
+    // MARK: Files on the server
+
+    enum FileProblem: Equatable {
+        /// It's gone, or Hermes won't hand it over: asking again by itself won't help.
+        case refused(String)
+        case failed(String)
+
+        var message: String { switch self { case .refused(let m), .failed(let m): m } }
+    }
+
+    static func fileKey(_ path: String, _ host: String) -> String { key(host + "\u{0}" + path) }
+    func problem(path: String, host: String) -> FileProblem? { problems[Self.fileKey(path, host)] }
+    func isDownloading(path: String, host: String) -> Bool { downloading.contains(Self.fileKey(path, host)) }
+    func playableFile(path: String, host: String) -> URL? { playable[Self.fileKey(path, host)] }
+
+    /// Get a picture from the server it's on. The work outlives the view that asked: a row is replaced
+    /// when its reply ends, and that mustn't cut the picture off. `again` asks even if it was refused before.
+    func fetch(path: String, host: String, from client: any HermesTransport, again: Bool = false) async {
+        let key = Self.fileKey(path, host)
+        guard captured[key] == nil else { return }
+        if let going = fetches[key] { return await going.value }
+        if !again, case .refused? = problems[key] { return }
+        let task = Task {
+            for wait in Self.retryWaits {
+                do {
+                    let file = try await client.file(atPath: path)
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                    if size > Self.maxBytes { problems[key] = .refused(Self.tooBig) }
+                    else if let data = try? Data(contentsOf: file), Self.isPicture(data) {
+                        capture(data, mime: nil, path: path, host: host)
+                        problems[key] = nil
+                    } else { problems[key] = .refused(Self.notAPicture) }
+                    break
+                } catch {
+                    problems[key] = Self.problem(for: error)
+                    guard case .failed? = problems[key], let wait else { break }
+                    try? await Task.sleep(for: wait)
+                }
+            }
+            fetches[key] = nil
+        }
+        fetches[key] = task
+        await task.value
+    }
+
+    static let tooBig = String(localized: "Too big to show here"), notAPicture = String(localized: "Can’t be shown here")
+    private static let retryWaits: [Duration?] = [.seconds(1), .seconds(4), nil]
+
+    private static func isPicture(_ data: Data) -> Bool {
+        CGImageSourceCreateWithData(data as CFData, nil).map { CGImageSourceGetCount($0) > 0 } ?? false
+    }
+
+    private static func problem(for error: Error) -> FileProblem {
+        switch error as? HermesError {
+        case .server(404, _, _)?: .refused(String(localized: "No longer on the server"))
+        case .forbidden?: .refused(String(localized: "Hermes keeps this file private"))
+        case .server(400..<500, let message, _)?: .refused(message.isEmpty ? String(localized: "Hermes refused it") : message)
+        case .unsupported?: .refused(String(localized: "This server can’t send files"))
+        default: .failed(String(localized: "Couldn’t download it"))
+        }
+    }
+
+    /// The file under its own name, to open, copy or save: the picture that's shown, or else a fresh download.
+    func localFile(path: String, host: String, from client: any HermesTransport) async throws -> URL {
+        let key = Self.fileKey(path, host)
+        guard let folder = filesDir?.appending(path: key) else { throw CocoaError(.fileWriteUnknown) }
+        let dest = folder.appending(path: Self.fileName(path))
+        let fm = FileManager.default
+        func put(_ place: (URL) throws -> Void) throws -> URL {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? fm.removeItem(at: dest)
+            try place(dest)
+            return dest
+        }
+        if let shown = captured[key] { return try put { try fm.copyItem(at: shown, to: $0) } }
+        downloading.insert(key)
+        defer { downloading.remove(key) }
+        do {
+            let file = try await client.file(atPath: path)
+            let url = try put { try fm.moveItem(at: file, to: $0) }
+            problems[key] = nil
+            return url
+        } catch {
+            problems[key] = Self.problem(for: error)
+            throw error
+        }
+    }
+
+    func play(path: String, host: String, from client: any HermesTransport) async {
+        guard !isDownloading(path: path, host: host), let url = try? await localFile(path: path, host: host, from: client) else { return }
+        playable[Self.fileKey(path, host)] = url
+    }
+
+    /// Hermes caches uploads as `doc_<hash>_<original name>` or `web-<hash>-<original name>`; this is the original name.
+    static func fileName(_ path: String) -> String {
+        let name = (path as NSString).lastPathComponent
+            .replacingOccurrences(of: #"^(?:(?:doc|img|file|audio|video|voice)_[0-9a-f]{8,}_|web-[0-9a-f]{16}-)(?=.)"#, with: "", options: .regularExpression)
+        return name.isEmpty || name == "/" || name == "." || name == ".." ? "File" : name
+    }
+
+    /// Downloads from a while ago. They can always be had again.
+    private func tidyFiles() {
+        guard let filesDir, let all = try? FileManager.default.contentsOfDirectory(at: filesDir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        for folder in all where (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map({ $0.timeIntervalSinceNow < -7 * 86_400 }) ?? false {
+            try? FileManager.default.removeItem(at: folder)
+        }
     }
 
     private var indexURL: URL? { capturedDir?.appending(path: "index.json") }

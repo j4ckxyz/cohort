@@ -9,7 +9,7 @@ Details behind the features in the [README](../README.md): how Cohort talks to H
 | Talks to | The gateway's web listener, `hermes dashboard` or `hermes serve` | The API server (`:8642`) |
 | Bots | All of them, with one sign-in | Each profile has its own key |
 | Replying in Discord, Telegram, CLI… chats | Yes | Read-only on current Hermes |
-| Pictures in background replies, stored pictures | Yes | No |
+| Pictures in background replies, files on the server | Yes | No |
 | New messages | Pushed by the server | Polling |
 | Hermes versions | 0.23.5 (others untested) | Any |
 
@@ -145,6 +145,32 @@ text returns to the message field.
 
 The model menu sets the model and reasoning effort for a chat (`/api/sessions/{id}/model`). Runs also carry it.
 
+## Slash commands
+
+Typing `/` lists Cohort's own commands (`/new`, `/stop`, `/retry`, `/undo`, `/compress`, `/title`, `/model`,
+`/help`), then the server's commands and skills from `commands.catalog`. Commands that only make sense in a
+terminal, or that a gateway refuses from an app, aren't listed. A path
+like `/usr/bin` is sent as a message.
+
+- **Running one:** `slash.exec` for commands and `command.dispatch` for skills (`hermes serve` sends some
+  commands there too). The answer is text, shown as a card only you see and Cohort doesn't keep; a message to
+  send, like `/plan`'s long prompt, whose bubble keeps showing what you typed; or text for the message field.
+- **`/undo` and `/compress`:** `session.mutate` on the Webapp, `session.undo` and `session.compress` on
+  `hermes serve`. Undo puts your message back in the message field.
+- **`/yolo`:** goes through `config.set` on `hermes serve`, whose command helper can't change the chat.
+- **Compacted chats:** after a compaction Hermes lists kept messages twice, and a message you took back
+  returns from its archive. Cohort shows each once and leaves out the ones taken back (remembered on this Mac).
+- **API key:** there's no command API, so only `/new`, `/stop`, `/retry`, `/title`, `/model` and `/help` work.
+
+## Mini chat
+
+*Settings ▸ General* records a shortcut: the keys held show as you press them, and they're taken once you let
+go. It's registered with Carbon's `RegisterEventHotKey`, which works in the sandbox without Accessibility
+access. Keys that type something need ⌘, ⌥ or ⌃, and Cohort's own and macOS's enabled shortcuts are refused;
+another app's can't be detected. The window is a panel that takes the keyboard without activating Cohort.
+Esc, the shortcut again or a click elsewhere closes it and keeps the text. Return starts a new chat with the
+bot last used there and brings up the main window. If that bot can't be reached, the message waits there.
+
 ## Live updates
 
 On a sign-in the server announces changed chats and Cohort reads those; a check every 30 s covers a missed
@@ -174,9 +200,14 @@ load 200 at a time, with **Load Earlier** for longer chats.
   automatically.
 - **Text.** Code blocks are highlighted and tables laid out, scrolling sideways when they're wide. LaTeX and
   Mermaid show as code.
-- **Pictures on a gateway.** Attached and generated pictures are read from the server (`/api/fs/read-data-url`,
-  then `/api/media`) when the chat is opened, and kept in `Media/`. Pictures deleted from the server show as a
-  file chip.
+- **Files on a gateway.** Attached and generated pictures are downloaded (`/api/fs/download`, or on older
+  servers `/api/fs/read-data-url` and `/api/media`) when the chat is opened, and kept in `Media/`. A download
+  carries on if its message is redrawn, is tried three times, and again when the connection comes back. Other
+  files are chips: click to open one, or play a video here. Pictures and chips can be opened, saved and copied.
+  Only types that can't run open; scripts, apps, web pages, archives and unknown types are saved instead. A chip
+  says why its file can't be had.
+- **Files with an API key.** The API server has no file downloads and doesn't include pictures in background
+  replies, so a chip there explains that and offers to sign in.
 - **Agent attachments (API key).** The agent attaches files as `MEDIA:/path` on the Hermes host, and uploads are
   saved as `[Image attached at: /path]`. The API server has no file endpoint, but in a *live* reply it
   swaps each readable image tag for a `data:` image in `assistant.completed`. Cohort pairs those with the
@@ -189,7 +220,28 @@ Attach with the paperclip (⇧⌘A), drag files or pictures onto the chat, or pr
 Finder or a picture on the clipboard (a screenshot, *Copy Image* in a browser). Text on the clipboard still
 pastes as text. Attachments wait in a row above the message field until you send.
 
-What Cohort can send is limited to what a chat turn carries:
+**Over a sign-in, any file goes as it is**, up to 100 MB each (Hermes takes 256 MiB but holds all of it in memory,
+several times over) and ten to a message. Cohort copies a file when you attach it, so moving or changing it
+afterwards makes no difference, and zips folders. When you send:
+
+1. Each file goes to the server with `file.attach`, the call Hermes' desktop app makes, which saves it in the
+   profile's `attachments/` folder. Up to 2 MiB, and above 16 MiB, it travels over the socket. In between, a webapp
+   gets it by request (`POST /api/chat/file-upload`), which leaves the socket free; that route shortens the name to
+   plain letters, so small files don't use it. A large file holds up everything else on the socket until it's
+   through, so other calls' timeouts wait for it. A server that isn't behind a local proxy pings every 20 s and
+   gives up on a connection that's still sending one file 20 s later; from there, a large file needs a quick connection.
+2. The message names each one, after your text, on a line of its own: ``@file:`/path` ``. Hermes expands that where the
+   agent runs: text is put into the conversation, anything else becomes a note saying where the file is and to use its
+   tools on it. Hermes would put in text up to half the model's context window and refuse the message past that, so once
+   a message's text files pass 100 KB, Cohort announces the rest the way Hermes does for a file sent in Discord
+   (`[The user sent a text document: '…'. It is saved at: …]`), and the agent reads what it needs.
+3. The transcript shows a chip for each, which opens, saves and copies like any file on the server. What Hermes added
+   to the message (`--- Attached Context ---`) isn't shown.
+
+If sending fails partway, Retry uploads only what's missing. Pictures go to the model instead (`image.attach_bytes`),
+scaled as below; one that can't be read goes as a file.
+
+**An API key** takes only what a chat turn carries:
 
 - **Pictures** go as OpenAI-style `image_url` parts with `data:` URLs, which Hermes validates and passes to
   the model. Cohort scales them to 2048 px on the long edge and re-encodes large ones as JPEG; small PNG,
@@ -199,7 +251,8 @@ What Cohort can send is limited to what a chat turn carries:
 - **Documents** are sent as text in `<attached_file name="…">` blocks before your message: text and code
   files as they are, PDFs and Word/RTF documents by extracting their text. Hermes caps a turn at 64 KB of
   text, so long documents are cut short (the chip says so). The transcript shows each block as a file chip.
-- **Anything else** (audio, video, archives, binaries, scanned PDFs with no text) is refused with a reason.
+- **Anything else** (audio, video, archives, binaries, scanned PDFs with no text) is refused: the API server has no
+  upload and rejects `file` parts.
 
 ## Routines
 
@@ -212,9 +265,12 @@ saved as sessions, so they have no transcript.
 ## Appearance
 
 *Settings ▸ Appearance* sets the colour of your bubbles (a preset, the system accent, or each bot's own
-colour) and a chat background (mesh-gradient presets, the bot's colour, or your own picture, with a dim
-slider). Like Messages, the default transcript is plain white or near-black, and wallpapers are pastel in
-light mode and deep tones in dark mode. They stay in the chat column, so the floating sidebar and inspector
+colour), the text size and a chat background. The default is **Translucent**: the window's own material
+(`NSVisualEffectView`'s `.underWindowBackground`, behind the window) with system fills for received bubbles, so
+Reduce Transparency, Increase Contrast and inactive windows look the way macOS wants. Glass is only for what
+floats: sidebar, toolbar, inspector, composer. **Solid** is plain white or near-black. Wallpapers (mesh
+gradients, the bot's colour, or your own picture, with a dim slider) are pastel in light mode and deep tones in
+dark mode. They stay in the chat column, so the floating sidebar and inspector
 glass don't pick up their colour. Coloured icons and avatars put their colour under real Liquid Glass
 (`glassEffect`, clear rather than tinted, because tinted glass greys out in inactive windows).
 
@@ -222,6 +278,19 @@ glass don't pick up their colour. Coloured icons and avatars put their colour un
 with NaturalLanguage), emails, phone numbers, postcodes, IP addresses, your servers' hostnames, usernames
 in paths and anything shaped like a key. Your bots' names stay. It's best effort: device names and
 details in pictures aren't caught.
+
+## Windows and menus
+
+The main window is a single `Window`; `WindowGroup(for: SidebarItem.self)` gives a chat a window of its own.
+Both views share one `ConversationState`, so they show the same messages and draft, and a chat counts as read
+when either shows it. Each window has a `WindowState` that the menu bar reaches with `@FocusedValue`, so *Chat*
+commands act on the window in front. Closing the last window leaves Cohort running, as Mail and Messages do,
+for notifications and the mini chat; automatic termination is off for the same reason. The open chat is saved
+and restored.
+
+The transcript is always at least as tall as the space it's shown in. With `.defaultScrollAnchor(.bottom)` alone,
+SwiftUI pushes a short chat down with a top inset of hundreds of points, and macOS draws the toolbar's
+scroll-edge backdrop over the whole inset: a grey band that flickers with the mouse.
 
 ## Hidden sessions
 

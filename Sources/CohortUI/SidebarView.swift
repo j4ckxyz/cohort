@@ -4,12 +4,13 @@ import UniformTypeIdentifiers
 
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
+    @Environment(WindowState.self) private var window
+    @Environment(\.openWindow) private var openWindow
+    @FocusState private var searching: Bool
     @State private var renaming: AgentState?
     @State private var keyEditing: AgentState?
     @State private var avatarPicking: AgentState?
     @State private var removing: AgentState?
-    @State private var renamingChat: ChatRef?
-    @State private var deletingChat: ChatRef?
     /// How many chats each expanded agent shows before "Show More".
     @State private var limits: [UUID: Int] = [:]
 
@@ -43,24 +44,25 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .contextMenu(forSelectionType: SidebarItem.self) { items in
+            if let item = items.first { menu(for: item) }
+        } primaryAction: { items in
+            switch items.first {
+            case .session?: if let item = items.first { openWindow(id: "chat", value: item) }
+            case .agent(let id)?: toggle(id)
+            default: break
+            }
+        }
+        .onDeleteCommand(perform: selectedChat.map { chat in { window.deleting = chat } })
         .searchable(text: $model.searchText, placement: .sidebar, prompt: "Search")
+        .searchFocused($searching)
+        .onChange(of: window.finds) { searching = true }
         .safeAreaBar(edge: .bottom, spacing: 0) { footer }
         .navigationSplitViewColumnWidth(min: 240, ideal: 290, max: 400)
         .onChange(of: model.selection) { _, new in
             if case .session(let a, _) = new { model.expandedAgents.insert(a) }
         }
         .sheet(item: $renaming) { RenameSheet(agent: $0) }
-        .sheet(item: $renamingChat) { RenameChatSheet(agent: $0.agent, session: $0.session) }
-        .confirmationDialog(
-            "Delete “\(deletingChat.map { model.shown(SessionRow.title(of: $0.session)) } ?? "")”?",
-            isPresented: Binding(get: { deletingChat != nil }, set: { if !$0 { deletingChat = nil } }),
-            presenting: deletingChat
-        ) { chat in
-            Button("Delete Chat", role: .destructive) { Task { await model.deleteSession(chat.agent, chat.session) } }
-            Button("Archive Instead") { Task { await model.archiveSession(chat.agent, chat.session) } }
-        } message: { chat in
-            Text("This deletes the chat and its messages from \(chat.agent.displayName)’s server, for every app that uses it. You can’t undo this. Archiving only hides it.")
-        }
         .sheet(item: $keyEditing) { KeySheet(agent: $0) }
         .fileImporter(isPresented: Binding(get: { avatarPicking != nil }, set: { if !$0 { avatarPicking = nil } }),
                       allowedContentTypes: [.image]) { result in
@@ -82,40 +84,60 @@ struct SidebarView: View {
         }
     }
 
-    private struct ChatRef: Identifiable {
-        let agent: AgentState
-        let session: HermesSession
-        var id: String { "\(agent.id)/\(session.id)" }
+    private func toggle(_ id: UUID) {
+        withAnimation(.snappy(duration: 0.25)) {
+            if model.expandedAgents.contains(id) { model.expandedAgents.remove(id) } else { model.expandedAgents.insert(id) }
+        }
+    }
+
+    private func chat(_ item: SidebarItem?) -> WindowState.ChatRef? {
+        guard case .session(let a, let id)? = item, let agent = model.agent(a),
+              let session = agent.allSessions.first(where: { $0.id == id }) else { return nil }
+        return .init(agent: agent, session: session)
+    }
+
+    private var selectedChat: WindowState.ChatRef? { chat(model.selection) }
+
+    @ViewBuilder
+    private func menu(for item: SidebarItem) -> some View {
+        if let chat = chat(item) {
+            Button("Open in New Window") { openWindow(id: "chat", value: item) }
+            Divider()
+            Button(chat.session.pinned == true ? "Unpin Chat" : "Pin Chat") { Task { await model.togglePin(chat.agent, chat.session) } }
+            Button("Rename Chat…") { window.renaming = chat }
+            Divider()
+            Button("Archive Chat") { Task { await model.archiveSession(chat.agent, chat.session) } }
+            Button("Delete Chat…", role: .destructive) { window.deleting = chat }
+        } else if case .agent(let id) = item, let agent = model.agent(id) {
+            menu(for: agent)
+        }
     }
 
     /// Agent row, then (when expanded) its chats as their own selectable rows. Built by hand rather
     /// than with DisclosureGroup so the chevron sits centred beside the avatar.
     @ViewBuilder
     private func rows(for agent: AgentState) -> some View {
-        let isOpen = model.expandedAgents.contains(agent.id)
-        AgentRow(agent: agent, expanded: isOpen) {
-            withAnimation(.snappy(duration: 0.25)) {
-                if isOpen { model.expandedAgents.remove(agent.id) } else { model.expandedAgents.insert(agent.id) }
-            }
-        }
+        // Searching shows the chats it found, whether or not the bot is open.
+        let isOpen = model.expandedAgents.contains(agent.id) || model.isSearching
+        AgentRow(agent: agent, expanded: isOpen) { toggle(agent.id) }
         .tag(SidebarItem.agent(agent.id))
-        .contextMenu { menu(for: agent) }
 
         if isOpen {
-            let sessions = model.showAutomatedRuns
-                ? AgentState.pinnedFirst(agent.allSessions.sorted { ($0.activityDate ?? .distantPast) > ($1.activityDate ?? .distantPast) })
-                : agent.listedConversations
+            let sessions = model.sidebarChats(agent)
             let limit = limits[agent.id] ?? 30
             ForEach(sessions.prefix(limit)) { session in
                 SessionRow(agent: agent, session: session)
                     .padding(.leading, 22)
                     .tag(SidebarItem.session(agent: agent.id, id: session.id))
-                    .contextMenu {
-                        Button(session.pinned == true ? "Unpin Chat" : "Pin Chat") { Task { await model.togglePin(agent, session) } }
-                        Button("Rename Chat…") { renamingChat = ChatRef(agent: agent, session: session) }
-                        Divider()
-                        Button("Archive Chat") { Task { await model.archiveSession(agent, session) } }
-                        Button("Delete Chat…", role: .destructive) { deletingChat = ChatRef(agent: agent, session: session) }
+                    .swipeActions(edge: .trailing) {
+                        Button("Delete", systemImage: "trash") { window.deleting = .init(agent: agent, session: session) }.tint(.red)
+                        Button("Archive", systemImage: "archivebox") { Task { await model.archiveSession(agent, session) } }.tint(.indigo)
+                    }
+                    .swipeActions(edge: .leading) {
+                        Button(session.pinned == true ? "Unpin" : "Pin", systemImage: session.pinned == true ? "pin.slash" : "pin") {
+                            Task { await model.togglePin(agent, session) }
+                        }
+                        .tint(.orange)
                     }
             }
             if sessions.count > limit {
@@ -416,7 +438,7 @@ private struct RenameSheet: View {
     }
 }
 
-private struct RenameChatSheet: View {
+struct RenameChatSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let agent: AgentState

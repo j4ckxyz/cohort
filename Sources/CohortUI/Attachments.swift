@@ -6,14 +6,16 @@ import UniformTypeIdentifiers
 
 /// A file or picture waiting in the composer.
 ///
-/// Hermes' API server takes images (as `data:` URLs) and text, nothing else. So pictures are
-/// scaled down and re-encoded, and documents are turned into text Cohort can inline: plain text
-/// and code as-is, PDFs and Word/RTF documents by extracting their text.
+/// Pictures are scaled down and re-encoded, for the model to look at. A gateway takes any other file as
+/// it is. The API server takes only pictures and text, so there documents are turned into text Cohort can
+/// inline: plain text and code as-is, PDFs and Word/RTF documents by extracting their text.
 public nonisolated struct ComposerAttachment: Identifiable, Equatable, Sendable {
     public enum Payload: Equatable, Sendable {
         /// `file` is the encoded image on disk, shown in the chat while the reply comes in.
         case image(dataURL: String, file: URL, thumbnail: Data)
         case document(text: String, note: String?)
+        /// A copy of the file, uploaded when the message is sent.
+        case file(URL, text: Int?)
     }
 
     public let id = UUID()
@@ -29,6 +31,7 @@ public nonisolated struct ComposerAttachment: Identifiable, Equatable, Sendable 
         switch payload {
         case .image(let url, _, _): url.utf8.count
         case .document(let text, _): text.utf8.count
+        case .file: 0
         }
     }
 
@@ -39,8 +42,17 @@ public nonisolated struct ComposerAttachment: Identifiable, Equatable, Sendable 
         return 0
     }
 
+    /// The file itself goes to the server.
+    var upload: (url: URL, text: Int?)? { if case .file(let url, let text) = payload { (url, text) } else { nil } }
+
+    /// Delete the copy of the file.
+    func discard() {
+        if let file = upload?.url { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+    }
+
     var kind: MediaKind {
-        isImage ? .image : (UTType(filenameExtension: (name as NSString).pathExtension)?.conforms(to: .sourceCode) == true ? .file : .document)
+        if upload != nil, [.image, .video, .audio].contains(MediaKind.from(path: name)) { return MediaKind.from(path: name) }
+        return isImage ? .image : (UTType(filenameExtension: (name as NSString).pathExtension)?.conforms(to: .sourceCode) == true ? .file : .document)
     }
 }
 
@@ -63,16 +75,41 @@ nonisolated enum AttachmentLoader {
     static let scratch: URL = {
         let dir = FileManager.default.temporaryDirectory.appending(path: "Cohort-Attachments")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // What an earlier launch left behind.
+        for old in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.addedToDirectoryDateKey])) ?? [] {
+            if let added = (try? old.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate, added < .now.addingTimeInterval(-86_400) {
+                try? FileManager.default.removeItem(at: old)
+            }
+        }
         return dir
     }()
 
+    static func keep(_ url: URL, name: String) -> URL? {
+        let dir = scratch.appending(path: UUID().uuidString)
+        let copy = dir.appending(path: name.replacingOccurrences(of: "/", with: "_"))
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: url, to: copy)
+            return copy
+        } catch { return nil }
+    }
+
     // MARK: Files
 
-    static func load(url: URL, textBudget: Int) throws -> ComposerAttachment {
+    /// `asFile`: the server takes files as they are.
+    static func load(url: URL, textBudget: Int, asFile: Bool = false) throws -> ComposerAttachment {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let name = url.lastPathComponent
         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentTypeKey, .fileSizeKey, .isPackageKey])
+        if asFile {
+            let type = values?.contentType ?? UTType(filenameExtension: url.pathExtension) ?? .data
+            if type.conforms(to: .image), !type.conforms(to: .svg), let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let picture = try? image(from: source, original: (values?.fileSize ?? 0) <= passthroughBytes ? try? Data(contentsOf: url) : nil, name: name) {
+                return picture
+            }
+            return try file(url, name: name, isDirectory: values?.isDirectory == true, type: type)
+        }
         if values?.isDirectory == true && values?.isPackage != true {
             throw AttachmentFailure(name: name, reason: "folders can’t be sent. Attach the files inside it instead.")
         }
@@ -101,10 +138,10 @@ nonisolated enum AttachmentLoader {
                                 budget: textBudget)
         }
         if type.conforms(to: .audiovisualContent) || type.conforms(to: .audio) || type.conforms(to: .movie) {
-            throw AttachmentFailure(name: name, reason: "Hermes’ API only accepts pictures and text, so audio and video can’t be sent.")
+            throw AttachmentFailure(name: name, reason: needsSignIn)
         }
         if type.conforms(to: .archive) || type.conforms(to: .executable) || type.conforms(to: .diskImage) {
-            throw AttachmentFailure(name: name, reason: "Hermes’ API only accepts pictures and text.")
+            throw AttachmentFailure(name: name, reason: needsSignIn)
         }
         // Anything else that turns out to be text: code, logs, configs, CSV, JSON, files with no extension.
         guard size <= maxReadBytes else { throw tooBig(name, size) }
@@ -112,10 +149,68 @@ nonisolated enum AttachmentLoader {
             throw AttachmentFailure(name: name, reason: "the file couldn’t be read.")
         }
         guard let text = decodeText(data) else {
-            throw AttachmentFailure(name: name, reason: "it isn’t a picture or a text document, and Hermes’ API only accepts those.")
+            throw AttachmentFailure(name: name, reason: needsSignIn)
         }
         let label = type == .data ? "Text" : (type.localizedDescription.map(capitalizedFirst) ?? "Text")
         return try document(text, name: name, kindLabel: label, budget: textBudget)
+    }
+
+    static let needsSignIn = "an API key can only send pictures and text. Sign in to this server to send any file (File ▸ Add Server…)."
+
+    // MARK: Any file
+
+    /// A copy of `url`, so it's still there (and still readable) when the message is sent. Folders, and the
+    /// folders that pass for files on a Mac, go as a zip archive.
+    private static func file(_ url: URL, name: String, isDirectory: Bool, type: UTType) throws -> ComposerAttachment {
+        let dir = scratch.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let name = isDirectory ? name + ".zip" : name
+        let copy = dir.appending(path: name)
+        do {
+            if isDirectory {
+                var problem: NSError?
+                var failure: Error?
+                // For uploading, the system hands over a zip archive of a folder.
+                NSFileCoordinator().coordinate(readingItemAt: url, options: .forUploading, error: &problem) { zip in
+                    do { try FileManager.default.copyItem(at: zip, to: copy) } catch { failure = error }
+                }
+                if let failure = failure ?? problem { throw failure }
+            } else {
+                // Also waits for a file that's still in iCloud. The size first: copying is free only on the same disk.
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                guard size <= OutgoingMessage.maxFileBytes else { throw tooBigToSend(name, size) }
+                var problem: NSError?
+                var failure: Error?
+                NSFileCoordinator().coordinate(readingItemAt: url, error: &problem) { source in
+                    do { try FileManager.default.copyItem(at: source, to: copy) } catch { failure = error }
+                }
+                if let failure = failure ?? problem { throw failure }
+            }
+            let size = (try? copy.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            guard size <= OutgoingMessage.maxFileBytes else { throw tooBigToSend(name, size) }
+            let label = isDirectory ? "Zip archive" : type == .data || type.isDynamic ? url.pathExtension.isEmpty ? "File" : url.pathExtension.uppercased()
+                : type.localizedDescription.map(capitalizedFirst) ?? "File"
+            return ComposerAttachment(name: name, payload: .file(copy, text: textSize(copy, size: size, type: type)),
+                                      detail: "\(label) · \(byteString(size))")
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            if error is AttachmentFailure { throw error }
+            throw AttachmentFailure(name: name, reason: (error as NSError).code == NSFileReadNoPermissionError
+                ? "Cohort isn’t allowed to read it." : "it couldn’t be read.")
+        }
+    }
+
+    /// How long a text file is, nil for anything else.
+    private static func textSize(_ url: URL, size: Int, type: UTType) -> Int? {
+        if [UTType.pdf, .archive, .audiovisualContent].contains(where: type.conforms(to:)) { return nil }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let start = (try? handle.read(upToCount: 8192)) ?? Data()
+        return start.isEmpty || start.contains(0) ? nil : size
+    }
+
+    private static func tooBigToSend(_ name: String, _ size: Int) -> AttachmentFailure {
+        AttachmentFailure(name: name, reason: "it’s \(byteString(size)), and the limit is \(byteString(OutgoingMessage.maxFileBytes)).")
     }
 
     // MARK: Images

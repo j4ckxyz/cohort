@@ -5,7 +5,7 @@ import Foundation
 public enum MediaKind: String, Sendable, Hashable {
     case image, video, audio, document, file
 
-    static func from(path: String) -> MediaKind {
+    public static func from(path: String) -> MediaKind {
         let ext = (path as NSString).pathExtension.lowercased()
         if MessageContent.imageExtensions.contains(ext) { return .image }
         if MessageContent.videoExtensions.contains(ext) { return .video }
@@ -22,8 +22,8 @@ public enum MediaRef: Hashable, Sendable, Identifiable {
     /// A video file Cohort can stream (`https://…/clip.mp4`).
     case video(URL)
     case youtube(id: String)
-    /// A file that lives on the Hermes host (`MEDIA:/home/…`, an uploaded attachment). The API
-    /// server has no file endpoint, so Cohort can only show it if it was captured from a live reply.
+    /// A file that lives on the Hermes host (`MEDIA:/home/…`, an uploaded attachment). A gateway hands it
+    /// over; the API server has no file endpoint, so there it only shows if it was captured from a live reply.
     case serverFile(path: String, kind: MediaKind)
     /// A document sent from Cohort, inlined as text in an `<attached_file>` block.
     case attachedFile(name: String, kind: MediaKind)
@@ -69,6 +69,19 @@ public struct MessageContent: Equatable, Sendable {
             return ""
         }
 
+        // Files sent through a gateway, and what Hermes added to the message about them.
+        let tail = matches(contextTailRE, in: text).first
+        if let tail { text.removeLast(tail[0].count) }
+        text = replace(fileRefRE, in: text) { g in
+            let path = g[1].trimmingCharacters(in: CharacterSet(charactersIn: "`\"'"))
+            let kind = MediaKind.from(path: path) == .file ? MediaKind.document : MediaKind.from(path: path)
+            if path.hasPrefix("/") || path.dropFirst().hasPrefix(":") { add(.serverFile(path: path, kind: kind)) }
+            // A path within the agent's folder says nothing about where that is.
+            else if tail != nil { add(.attachedFile(name: (path as NSString).lastPathComponent, kind: kind)) }
+            else { return g[0] }
+            return ""
+        }
+
         // Pictures a model without eyes was told about: what Hermes saw in each, before what you wrote.
         // Taken off whole, so nothing in a description is treated as part of your message.
         while let g = matches(imageNoteRE, in: text).first {
@@ -91,12 +104,12 @@ public struct MessageContent: Equatable, Sendable {
         // What Hermes asks on your behalf when a picture came without words.
         if !media.isEmpty, text.trimmingCharacters(in: .whitespacesAndNewlines) == "What do you see in this image?" { text = "" }
         text = replace(sentFileRE, in: text) { g in
-            let declared = g[1].lowercased()
+            let declared = g[1].lowercased(), path = g[3].isEmpty ? g[4] : g[3]
             let kind: MediaKind = declared.contains("image") || declared.contains("photo") ? .image
                 : declared.contains("video") ? .video
                 : declared.contains("audio") || declared.contains("voice") ? .audio
-                : MediaKind.from(path: g[3]) == .file ? .document : MediaKind.from(path: g[3])
-            add(.serverFile(path: g[3], kind: kind))
+                : MediaKind.from(path: path) == .file ? .document : MediaKind.from(path: path)
+            add(.serverFile(path: path, kind: kind))
             return ""
         }
 
@@ -242,7 +255,12 @@ public struct MessageContent: Equatable, Sendable {
     static let imageRefRE = try! NSRegularExpression(
         pattern: #"(?m)^@image:(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)$(?:\n\[screenshot\]$)*"#)
     static let sentFileRE = try! NSRegularExpression(
-        pattern: #"\[The user sent an? ([^:\]\n]{1,40}): '([^'\n]+)'\. It is saved at: (\S+?)\.?(?:\s[^\]]*)?\]"#)
+        pattern: #"\[The user sent an? ([^:\]\n]{1,40}): '([^'\n]+)'\. It is saved at: (?:([^\]\n]+?)\. Its [^\]]*|(\S+?)\.?(?:\s[^\]]*)?)\]"#)
+    /// A file of its own line, as Cohort and Hermes' desktop app send them.
+    static let fileRefRE = try! NSRegularExpression(pattern: #"(?m)^@file:(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)$"#)
+    /// What Hermes adds to the end of a message with references in it.
+    static let contextTailRE = try! NSRegularExpression(
+        pattern: #"(?:\n\n--- Context Warnings ---\n- @[\s\S]*|\n\n--- Attached Context ---\n\n(?:📎|📄|📁|🌐|🧾|📌) @[\s\S]*)\z"#)
     static let urlRE = try! NSRegularExpression(pattern: #"https?://[^\s<>()\[\]"'`]+"#)
     /// `OutgoingMessage.attachedFileBlock`. A block Hermes cut short (64 KiB cap) runs to the end.
     static let attachedFileRE = try! NSRegularExpression(
@@ -280,11 +298,24 @@ public struct MessageContent: Equatable, Sendable {
 // MARK: - Gateway framing
 
 public enum GatewayFraming {
+    /// Compacting a chat can put the summary of what it removed into a message it keeps. That message alone.
+    public static func withoutSummary(_ text: String) -> String {
+        let prior = "[PRIOR CONTEXT — for reference only; not a new message]"
+        if text.hasPrefix(prior), let end = text.range(of: "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]") {
+            return text[..<end.lowerBound].dropFirst(prior.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if text.hasPrefix("[CONTEXT COMPACTION"), let end = text.range(of: "--- END OF CONTEXT SUMMARY"),
+           let close = text[end.upperBound...].range(of: " ---") {
+            return text[close.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text
+    }
+
     /// Strip the machine framing Hermes' chat gateways wrap around what you actually typed:
     /// `[Triggering message id: …]` lines and `[OUT-OF-BAND USER MESSAGE …]` (a "steer" sent
     /// while the agent was busy).
     public static func strip(_ text: String) -> String {
-        var t = text
+        var t = withoutSummary(text)
         t = t.replacingOccurrences(of: #"(?m)^\[Triggering message id: [^\n]*\]\n*"#, with: "", options: .regularExpression)
         if t.hasPrefix("[OUT-OF-BAND USER MESSAGE") {
             var lines = t.components(separatedBy: "\n")

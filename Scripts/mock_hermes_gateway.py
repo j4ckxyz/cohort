@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import struct
 import socketserver
 import sys
@@ -32,10 +33,12 @@ USER, PASSWORD = "admin", "mock-password"
 LOCK = threading.RLock()
 TOKENS, TICKETS, SOCKETS = set(), set(), set()
 EPOCH = uuid.uuid4().hex
+STAGED = {}         # files taken by a request, until file.attach
 FILES = {}          # path -> (mime, base64)
 PROFILES = {}       # name -> {"chats": {id: Chat}, "jobs": []}
 ROW = [0]
-CFG = {"parked": [], "refuse": 0, "lose_tickets": 0}
+CFG = {"parked": [], "refuse": 0, "lose_tickets": 0, "fail_files": 0, "slow_files": 0, "files_asked": 0,
+       "upload_route": True, "refuse_files": [], "files_taken": []}
 
 
 def now():
@@ -260,6 +263,8 @@ class Socket:
             c = Chat("local" if WEBAPP else "gui", p.get("title"))
             PROFILES[prof]["chats"][c.id] = c
             return self.attach(c)
+        if m == "commands.catalog":
+            return CATALOG
         if not c:
             raise Refused(4007, "session not found", "not_found")
         if m == "session.resume":
@@ -277,6 +282,19 @@ class Socket:
             if not WEBAPP:
                 self.pictures.setdefault(c.id, []).append(path)
             return {"path": path, "mime": "image/png"} if WEBAPP else {"attached": True}
+        if m == "file.attach":
+            if set(p) - {"session_id", "profile", "path", "data_url", "name", "staged_upload"}:
+                raise Refused(4000, "unknown parameter", "invalid_params")
+            CFG["files_taken"].append("request" if p.get("staged_upload") else "socket")
+            if p["name"] in CFG["refuse_files"]:
+                raise Refused(5028, "disk full", "storage_unavailable")
+            data = STAGED.pop(p["staged_upload"]["path"]) if WEBAPP and p.get("staged_upload") else p["data_url"].split("base64,", 1)[1]
+            stem, dot, ext = p["name"].rpartition(".")
+            path, n = "/srv/hermes/attachments/" + p["name"], 2
+            while path in FILES:
+                path, n = "/srv/hermes/attachments/%s-%d%s%s" % (stem, n, dot, ext), n + 1
+            FILES[path] = ("application/octet-stream", data)
+            return {"attached": True, "name": path.rsplit("/", 1)[1], "path": path, "ref_text": "@file:`%s`" % path, "uploaded": True}
         if m == "prompt.submit":
             known = next((a for a, r in c.receipts.items() if WEBAPP and r.get("input") == p.get("input_id")), None)
             if known:
@@ -289,6 +307,13 @@ class Socket:
                                      "[If you need a closer look, use vision_analyze with image_url: %s ~]" % x for x in paths) + "\n\n" + text
             elif paths:
                 stored = "\n".join([text] + ["@image:" + x for x in paths])
+            blocks = []
+            for ref in re.findall(r"@file:`([^`\n]+)`", text):
+                f = base64.b64decode(FILES[ref][1])
+                blocks.append("\U0001F4CE @file:`%s` (application/octet-stream, %d B) \u2014 binary file, not inlined as text." % (ref, len(f)) if b"\0" in f or not f
+                              else "\U0001F4C4 @file:`%s` (1 tokens)\n```\n%s\n```" % (ref, f.decode("utf-8", "replace")))
+            if blocks:
+                stored += "\n\n--- Attached Context ---\n\n" + "\n\n".join(blocks)
             t = Turn(c, text, stored, uuid.uuid4().hex)
             c.receipts[t.admission] = {"status": "queued", "input": p.get("input_id")}
             if c.turn:
@@ -315,6 +340,35 @@ class Socket:
             t.answered.set()
             c.emit(m.split(".")[0] + ".settled", {"prompt_id": p["prompt_id"]}, t.admission)
             return {"status": "resolved"}
+        if m in ("slash.exec", "command.dispatch"):
+            line = p["command"] if m == "slash.exec" else p["name"] + " " + p.get("arg", "")
+            name, _, arg = line.lstrip("/").strip().partition(" ")
+            if name == "notes":
+                if m == "slash.exec" and not WEBAPP:
+                    raise Refused(4018, "skill command: use command.dispatch for /notes")
+                text = ('[IMPORTANT: The user has invoked the "notes" skill, indicating they want you to follow its instructions. '
+                        "The full skill content is loaded below.]\n\n# Notes\n\nKeep notes.")
+                if arg:
+                    text += "\n\nThe user has provided the following instruction alongside the skill invocation: " + arg
+                return {"type": "skill", "name": "notes", "message": text, "display": ("/notes " + arg).strip()}
+            if name == "plan":
+                return {"type": "send", "message": "Write a plan, and change nothing.\n\nThe task: " + arg, "notice": "Planning."}
+            if name == "draft":
+                return {"type": "prefill", "message": "Dear " + arg}
+            if name == "short":
+                return {"type": "alias", "target": "/status"}
+            if name in ("status", "reasoning"):
+                return {"output": "\x1b[1mStatus\x1b[0m: idle" if name == "status" else "Reasoning: " + arg}
+            raise Refused(4018, "unsupported command", "unsupported_command")
+        if m == "session.undo" or m == "session.mutate" and p["operation"] == "rewind":
+            at = next(i for i in reversed(range(len(c.rows))) if c.rows[i]["role"] == "user") if m == "session.undo" else \
+                next(i for i, r in enumerate(c.rows) if r["id"] == p["payload"]["target_message_id"])
+            del c.rows[at:]
+            c.revision += 1
+            changed()
+            return {"removed": 1}
+        if m == "session.compress" or m == "session.mutate" and p["operation"] == "compress":
+            return {"summary": {"headline": "Compressed: 8 → 3 messages", "token_line": "Tokens: 900 → 300"}}
         if m in ("config.set", "session.mutate", "prompt.resolve_unknown"):
             return {"ok": True}
         raise Refused(-32601, "unknown method: " + m)
@@ -347,7 +401,9 @@ class Handler(BaseHTTPRequestHandler):
     def go(self, method):
         u = urlsplit(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
-        data = self.body() if method in ("POST", "PUT", "PATCH") else {}
+        multipart = (self.headers.get("Content-Type") or "").startswith("multipart/")
+        data = self.body() if method in ("POST", "PUT", "PATCH") and not multipart else {}
+        raw = self.rfile.read(int(self.headers["Content-Length"])) if multipart else b""
         path = u.path
         if path == "/auth/password-login" and method == "POST":
             if (data.get("username"), data.get("password")) != (USER, PASSWORD):
@@ -360,8 +416,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.out({"version": "0.23.5", "release_date": "2026.9.24", "gateway_running": True,
                              "components": {"platforms": {"status": "ok", "configured": 2, "connected": 2}}, "auth_required": True, "auth_providers": ["basic"], "profiles": list(PROFILES), "parked_profiles": CFG["parked"]})
         if path == "/_mock/set":
+            FILES.update(data.pop("files", {}))
             CFG.update(data)
-            return self.out({})
+            return self.out(CFG)
         if path == "/api/ws":
             ticket = (self.headers.get("Sec-WebSocket-Protocol") or "").split("hermes-gateway-ticket.")[-1]
             if CFG["lose_tickets"] > 0:     # as if the gateway had restarted since it gave them
@@ -386,9 +443,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.signed_in():
             return self.out({"detail": "Unauthorized"}, 401)
         with LOCK:
-            return self.api(method, path, q, data)
+            return self.api(method, path, q, data, raw)
 
-    def api(self, method, path, q, data):
+    def api(self, method, path, q, data, raw=b""):
         prof = q.get("profile") or data.get("profile") or "default"
         if path == "/auth/logout":
             TOKENS.clear()
@@ -402,6 +459,31 @@ class Handler(BaseHTTPRequestHandler):
                 return self.out({"detail": "exists"}, 409)
             PROFILES[data["name"]] = {"chats": {}, "jobs": []}
             return self.out({"ok": True})
+        if path == "/api/chat/file-upload" and WEBAPP and CFG["upload_route"]:
+            time.sleep(CFG["slow_files"])
+            body = raw.partition(b"\r\n\r\n")[2]
+            body = body[:body.rindex(b"\r\n--")]
+            if len(body) > 16 << 20:
+                return self.out({"detail": "File is too large; cap is 16 MiB"}, 413)
+            staged = "/srv/hermes/uploads/web-" + uuid.uuid4().hex
+            STAGED[staged] = base64.b64encode(body).decode()
+            return self.out({"ok": True, "path": staged, "size": len(body), "staged_upload": {"install_id": "x", "path": staged, "profile_home": "/srv/hermes"}})
+        if path == "/api/fs/download":
+            CFG["files_asked"] += 1
+            time.sleep(CFG["slow_files"])
+            if CFG["fail_files"] > 0:
+                CFG["fail_files"] -= 1
+                return self.out({"detail": "busy"}, 503)
+            f = FILES.get(q.get("path"))
+            if not f:
+                return self.out({"detail": "File not found"}, 404)
+            b = base64.b64decode(f[1])
+            self.send_response(200)
+            self.send_header("Content-Type", f[0])
+            self.send_header("Content-Length", str(len(b)))
+            self.send_header("Content-Disposition", "attachment")
+            self.end_headers()
+            return self.wfile.write(b)
         if path in ("/api/fs/read-data-url", "/api/media"):
             f = FILES.get(q.get("path"))
             if not f:
@@ -477,6 +559,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self): self.go("DELETE")
 
 
+CATALOG = {
+    "pairs": [["/status", "Show the session"], ["/reasoning", "Set the effort (usage: /reasoning [low|high])"],
+              ["/plan", "Write a plan (usage: /plan [task])"], ["/draft", "Start a letter (usage: /draft <name>)"], ["/model", "Switch model"],
+              ["/skin", "Change the theme"], ["/short", "alias → /status"], ["/gone", "Not on this server"],
+              ["/notes", "Takes notes"], ["/unused", "Came with Hermes"]],
+    "sub": {"/reasoning": ["low", "high"]},
+    "canon": {"/status": "/status", "/st": "/status", "/model": "/model"},
+    "commands": {"/skin": {"desktop": None}, "/model": {"desktop": "hidden"}},
+    "skills": {"/notes": {"usage": 3, "origin": "local"}, "/unused": {"usage": 0, "origin": "bundled"}},
+    "categories": [], "warning": "",
+}
 for name in ("default", "second", "parked"):
     PROFILES[name] = {"chats": {}, "jobs": []}
 CFG["parked"] = ["parked"]

@@ -201,6 +201,7 @@ struct GeneralSettingsPane: View {
                     }
                 }
             }
+            MiniChatSection(mini: model.miniChat)
             SoftwareUpdateSection()
             if model.servers.contains(where: { $0.signIn == nil }) {
                 Section("API Key Servers") {
@@ -212,6 +213,32 @@ struct GeneralSettingsPane: View {
             }
         }
         .settingsPane()
+    }
+}
+
+private struct MiniChatSection: View {
+    let mini: MiniChat
+
+    var body: some View {
+        Section {
+            LabeledContent {
+                HotKeyRecorder(key: mini.hotKey, set: mini.setHotKey, listening: mini.pause)
+            } label: {
+                SettingLabel("Keyboard shortcut", "Opens the mini chat over any app.")
+            }
+            LabeledContent("Try it") {
+                Button("Open Mini Chat") { mini.open() }
+            }
+        } header: {
+            Text("Mini Chat")
+        } footer: {
+            Text(mini.hotKeyFailed
+                 ? "Another app may be using this shortcut. Record a different one."
+                 : "Type a message and press Return to start a new chat. Esc closes it. It works while Cohort is running, also with its window closed.")
+                .font(.subheadline)
+                .foregroundStyle(mini.hotKeyFailed ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
@@ -307,11 +334,26 @@ struct AppearanceSettingsPane: View {
                 }
             }
 
+            Section("Text") {
+                LabeledContent("Size") {
+                    HStack(spacing: 12) {
+                        Slider(value: $appearance.textSize, in: AppearanceSettings.textSizes, step: 1)
+                            .labelsHidden().frame(width: 200)
+                        Text("\(Int(appearance.textSize)) pt")
+                            .monospacedDigit().foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
+                    }
+                }
+            }
+
             Section("Chat Background") {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 92, maximum: 120), spacing: 12)], spacing: 12) {
                     ForEach(ChatBackground.presets) { style in
                         BackgroundTile(title: style.title, selected: appearance.background == style) {
-                            ChatBackdrop(style: style, image: nil, tint: previewTint, dim: 0)
+                            if style == .translucent {
+                                TranslucentSample()
+                            } else {
+                                ChatBackdrop(style: style, image: nil, tint: previewTint, dim: 0)
+                            }
                         } action: {
                             appearance.background = style
                         }
@@ -334,7 +376,7 @@ struct AppearanceSettingsPane: View {
                     }
                 }
                 .padding(.vertical, 4)
-                if appearance.background != .none {
+                if appearance.hasWallpaper {
                     LabeledContent("Dim") {
                         HStack(spacing: 12) {
                             Slider(value: $appearance.backgroundDim, in: 0...0.9).frame(width: 200)
@@ -422,6 +464,7 @@ private struct ThemePreview: View {
         let theme = model.appearance
         let fill = theme.userBubble(bot: tint)
         ZStack {
+            if theme.background == .translucent { TranslucentSample() }
             ChatBackdrop(style: theme.background, image: theme.customImage, tint: tint, dim: theme.backgroundDim)
             VStack(spacing: 8) {
                 HStack {
@@ -434,7 +477,7 @@ private struct ThemePreview: View {
                 HStack {
                     Text("Clean 3–4 ft at 7am, offshore wind 🏄")
                         .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(theme.hasBackground ? AnyShapeStyle(.regularMaterial) : AnyShapeStyle(.fill.secondary),
+                        .background(theme.receivedBubble,
                                     in: .rect(cornerRadius: 16, style: .continuous))
                     Spacer()
                 }

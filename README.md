@@ -66,12 +66,18 @@ You'll also need a Hermes agent you can [sign in to](#connect-to-hermes). Cohort
   pin and archive them too.
 - **Replies that keep going.** Switch chats, lose Wi-Fi or quit, and your agent finishes on the server.
   A reply started somewhere else (say Discord) shows as *Working…* too.
-- **Send files and pictures.** Use the paperclip, drag them in, or paste a screenshot with ⌘V.
-  Pictures go to the model; PDFs, documents and code go as text.
+- **Send any file.** Use the paperclip, drag it in, or paste with ⌘V: pictures, PDFs, audio, video, archives,
+  whole folders, up to 100 MB each. (An API key can only send pictures and text.)
+- **Get files back.** Pictures your agent sends show in the chat. Open, save or copy them and any other file it
+  attaches, and play its videos. (Needs a sign-in; an API key can't download files.)
 - **See what your agent did.** Tool calls fold up above each reply, with their arguments and results,
   and failures flagged. Code blocks and tables are laid out properly.
 - **Stay in charge.** Approve or deny commands, answer your agent's questions, add to a reply while it's
   being written, and pick the model and reasoning effort for each chat. (Needs a recent Hermes.)
+- **Mini chat.** Record a shortcut in *Settings ▸ General* and press it in any app: type a message, press
+  Return, and it opens as a new chat in Cohort. Tab switches bots and Esc closes it.
+- **Slash commands.** Type `/` for your server's commands and skills, like `/compress`, `/undo` or `/plan`.
+  What a command says shows in the chat. (With an API key, only Cohort's own commands work.)
 - **Know when something happens.** Notifications for new messages and for agents waiting on you, and a
   Dock badge for unread chats.
 - **Routines.** The scheduled jobs each agent runs, with their schedule in plain words, next and last
@@ -80,8 +86,11 @@ You'll also need a Hermes agent you can [sign in to](#connect-to-hermes). Cohort
   web when you click them. Settings can load them automatically and add website icons next to links.
 - **Skills, tokens and cost.** The inspector lists what each agent can do and what a chat has used.
 - **Make new bots.** *New Bot* (⇧⌘N) creates a new profile on your server and adds it to the sidebar.
-- **Made for macOS 26.** Liquid Glass, Messages-style bubbles, chat wallpapers in light and dark, and
-  **Hide Personal Info** (⇧⌘H) for screenshots.
+- **Made for macOS 26.** A translucent window, Liquid Glass, Messages-style bubbles, chat wallpapers in light
+  and dark, and **Hide Personal Info** (⇧⌘H) for screenshots.
+- **At home on the Mac.** Everything is in the menu bar with the shortcuts you'd expect. Double-click a chat for
+  a window of its own, ⌘F to find one, ⌃Tab for the next, ⌘+ for bigger text, swipe to pin, archive or delete,
+  Quick Look for files, and a toolbar you can customize. Cohort reopens on the chat you left.
 
 <table>
   <tr>
@@ -209,8 +218,12 @@ Anyway*, or install with the Terminal command instead.
 <details>
 <summary><b>Can I send any file?</b></summary>
 
-Pictures, and documents Cohort can turn into text: PDFs with text, Word and RTF documents, Markdown,
-plain text, code, CSV and JSON. Audio, video and archives can't be sent yet. Long documents are cut to what Hermes accepts in one message (64 KB of text).
+Yes, when you're signed in to the server: any type, up to 100 MB a file and ten files a message. Folders are
+zipped. Pictures go to the model to look at; everything else is put on the server as it is, where your agent
+can open it with its tools.
+
+With an API key, Hermes takes only pictures and text. PDFs with text, Word and RTF documents, Markdown, code, CSV
+and JSON go as text, cut to 64 KB per message. Audio, video and archives need a sign-in.
 </details>
 
 <details>
@@ -219,6 +232,21 @@ plain text, code, CSV and JSON. Audio, video and archives can't be sent yet. Lon
 No. Replies run on the server and Cohort catches up when you come back. If the server itself restarts
 mid-reply, the reply is marked as cut off. With an API key this needs Hermes 0.23 or later, and messages with
 pictures are the exception: those use the live stream, so quitting stops that reply.
+</details>
+
+<details>
+<summary><b>Why do my agent's pictures show as files?</b></summary>
+
+You're probably connected with an API key, which Hermes doesn't let download files. Sign in with your username
+and password at your server's Webapp or dashboard address (*File ▸ Add Server…*): the same bots move over, and
+pictures show in the chats you already have.
+</details>
+
+<details>
+<summary><b>Why doesn't my mini chat shortcut work?</b></summary>
+
+Cohort has to be running. It stays open when you close its window, but not after you quit it (⌘Q). If another app uses the same keys, record different ones. It needs no Accessibility permission:
+macOS tells Cohort about that one combination and no other key.
 </details>
 
 <details>

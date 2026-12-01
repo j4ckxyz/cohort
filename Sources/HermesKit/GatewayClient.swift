@@ -203,7 +203,25 @@ public final class GatewayClient: HermesTransport {
         try decode([HermesToolset].self, try await connection.request("GET", "/api/tools/toolsets", query: query()))
     }
 
+    // MARK: Slash commands
+
+    public func slashCommands() async throws -> [SlashCommand] { try await connection.slashCommands(profile) }
+
+    public func runSlash(_ line: SlashLine, skill: Bool, sessionID: String) async throws -> SlashOutcome {
+        try await connection.runSlash(profile, stored: sessionID, line: line, skill: skill)
+    }
+
+    public func undo(sessionID: String, row: String) async throws { try await connection.undo(profile, stored: sessionID, row: row) }
+
+    public func compress(sessionID: String, focus: String) async throws -> String {
+        try await connection.compress(profile, stored: sessionID, focus: focus)
+    }
+
     // MARK: Turns
+
+    public func upload(_ file: URL, name: String, sessionID: String) async throws -> String {
+        try await connection.upload(file, name: name, profile: profile, stored: sessionID)
+    }
 
     public func submitRun(sessionID: String, message: OutgoingMessage, idempotencyKey: String, model: ModelChoice?) async throws -> HermesClient.RunStatus {
         try await connection.submit(profile, stored: sessionID, message: message, key: idempotencyKey, model: model)
@@ -276,6 +294,16 @@ public final class GatewayClient: HermesTransport {
         let url = (try? await connection.json("GET", "/api/fs/read-data-url", query: query(["path": path])))?["dataUrl"].stringValue
         if let url, url.hasPrefix("data:image/") { return url }
         return (try? await connection.json("GET", "/api/media", query: query(["path": path])))?["data_url"].stringValue
+    }
+
+    public func file(atPath path: String) async throws -> URL {
+        do { return try await connection.download("/api/fs/download", query: query(["path": path])) } catch let error as HermesError {
+            // Older servers have no downloads, but some hand over pictures.
+            guard case .server(404, _, _) = error, let url = await picture(atPath: path), let data = MessageContent.decodeDataURL(url).0 else { throw error }
+            let file = FileManager.default.temporaryDirectory.appending(path: "cohort-" + UUID().uuidString)
+            try data.write(to: file)
+            return file
+        }
     }
 
     public func respond(toApproval prompt: RunPrompt, runID: String, choice: String) async throws {

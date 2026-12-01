@@ -74,6 +74,8 @@ public actor GatewayConnection {
     private(set) var processEpoch: String?
     private var lastHeard = Date.distantPast
     private var nextCall = 0
+    /// Files on their way over the socket.
+    private var uploading = 0
     private struct Waiting { var continuation: CheckedContinuation<JSONValue, Error>; var apply: ((JSONValue) -> Void)? }
     private var waiting: [Int: Waiting] = [:]
     private var watchers: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -170,13 +172,17 @@ public actor GatewayConnection {
 
     /// A request to this server's own origin only.
     private func raw(_ method: String, _ path: String, query: [URLQueryItem] = [], body: JSONValue? = nil,
-                     timeout: TimeInterval? = nil, signedIn: Bool = true) async throws -> (Int, Data, HTTPURLResponse) {
+                     timeout: TimeInterval? = nil, signedIn: Bool = true, upload: (body: Data, type: String)? = nil) async throws -> (Int, Data, HTTPURLResponse) {
         var r = URLRequest(url: HermesEndpoint(baseURL: baseURL).url(path, query: query))
         r.httpMethod = method
         if let timeout { r.timeoutInterval = timeout }
         if let body {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
             r.httpBody = try JSONEncoder().encode(body)
+        }
+        if let upload {
+            r.setValue(upload.type, forHTTPHeaderField: "Content-Type")
+            r.httpBody = upload.body
         }
         if signedIn, !cookies.isEmpty {
             r.setValue(cookies.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), forHTTPHeaderField: "Cookie")
@@ -217,28 +223,64 @@ public actor GatewayConnection {
     }()
 
     func request(_ method: String, _ path: String, query: [URLQueryItem] = [], body: JSONValue? = nil,
-                 timeout: TimeInterval? = nil) async throws -> Data {
+                 timeout: TimeInterval? = nil, upload: (body: Data, type: String)? = nil) async throws -> Data {
         guard !cookies.isEmpty else { throw HermesError.signInExpired }
-        var (status, data, response) = try await raw(method, path, query: query, body: body, timeout: timeout)
+        var (status, data, response) = try await raw(method, path, query: query, body: body, timeout: timeout, upload: upload)
         if Self.refused(status, response) {
             // A refused request wasn't carried out, so it's safe to repeat. One more try tells a moment's
             // refusal from a session that has ended. Hermes ends them all when it changes its signing key:
             // with none set, at every restart and every plugin reload (0.23.5).
             try await Task.sleep(for: Self.refusalPause)
             guard !signedOut else { throw HermesError.signInExpired }
-            (status, data, response) = try await raw(method, path, query: query, body: body, timeout: timeout)
+            (status, data, response) = try await raw(method, path, query: query, body: body, timeout: timeout, upload: upload)
         }
-        guard !(200..<300).contains(status) else { return data }
+        if let error = failure(status, data, response) { throw error }
+        return data
+    }
+
+    /// A file's bytes, straight to disk. Yours to move or delete.
+    func download(_ path: String, query: [URLQueryItem]) async throws -> URL {
+        guard !cookies.isEmpty else { throw HermesError.signInExpired }
+        var (file, response) = try await rawDownload(path, query)
+        if Self.refused(response.statusCode, response) {
+            try? FileManager.default.removeItem(at: file)
+            try await Task.sleep(for: Self.refusalPause)
+            guard !signedOut else { throw HermesError.signInExpired }
+            (file, response) = try await rawDownload(path, query)
+        }
+        if (200..<300).contains(response.statusCode) { return file }
+        defer { try? FileManager.default.removeItem(at: file) }
+        throw failure(response.statusCode, (try? Data(contentsOf: file)) ?? Data(), response) ?? HermesError.decoding("No file")
+    }
+
+    private func rawDownload(_ path: String, _ query: [URLQueryItem]) async throws -> (URL, HTTPURLResponse) {
+        var r = URLRequest(url: HermesEndpoint(baseURL: baseURL).url(path, query: query))
+        r.setValue("*/*", forHTTPHeaderField: "Accept")
+        r.setValue(cookies.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; "), forHTTPHeaderField: "Cookie")
+        do {
+            let (file, response) = try await http.download(for: r, delegate: NoRedirects.shared)
+            guard let response = response as? HTTPURLResponse else { throw HermesError.decoding("No HTTP response") }
+            adopt(response)
+            return (file, response)
+        } catch let e as URLError {
+            throw HermesError.from(e, host: host)
+        } catch is CancellationError {
+            throw HermesError.cancelled
+        }
+    }
+
+    private func failure(_ status: Int, _ data: Data, _ response: HTTPURLResponse) -> HermesError? {
         let (message, code) = HermesClient.errorMessage(data)
         switch status {
-        case _ where Self.refused(status, response): throw HermesError.signInExpired
+        case 200..<300: return nil
+        case _ where Self.refused(status, response): return .signInExpired
         case 300..<400:
-            throw HermesError.notHermes(detail: "It redirected to \(response.value(forHTTPHeaderField: "Location") ?? "another address").")
-        case 403: throw HermesError.forbidden(message)
-        case 429: throw HermesError.rateLimited(retryAfter: response.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init))
+            return .notHermes(detail: "It redirected to \(response.value(forHTTPHeaderField: "Location") ?? "another address").")
+        case 403: return .forbidden(message)
+        case 429: return .rateLimited(retryAfter: response.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init))
         case 502, 504:
-            throw HermesError.unreachable(host: host, reason: "A proxy (such as Tailscale Serve or nginx) answered with HTTP \(status), but the Hermes gateway behind it isn’t responding.")
-        default: throw HermesError.server(status: status, message: message, code: code)
+            return .unreachable(host: host, reason: "A proxy (such as Tailscale Serve or nginx) answered with HTTP \(status), but the Hermes gateway behind it isn’t responding.")
+        default: return .server(status: status, message: message, code: code)
         }
     }
 
@@ -373,6 +415,8 @@ public actor GatewayConnection {
             while self.socket === ws {
                 ws.sendPing { error in if error == nil { Task { await self.heard(mine) } } }
                 try? await Task.sleep(for: Self.pingInterval)
+                // Nothing gets through behind a large file that's still going up.
+                if self.uploading > 0 { self.lastHeard = .now }
                 if self.socket === ws, Date.now.timeIntervalSince(self.lastHeard) > 50 {
                     return self.lost(mine, HermesError.unreachable(host: self.host, reason: "The live connection stopped answering."))
                 }
@@ -426,28 +470,54 @@ public actor GatewayConnection {
     }
 
     /// Call a JSON-RPC method. `apply` runs the moment the answer arrives, before any later event.
+    /// `file` becomes one of the parameters, as a `data:` URL.
     @discardableResult
-    func call(_ method: String, _ params: [String: JSONValue] = [:], timeout: Double = 40,
+    func call(_ method: String, _ params: [String: JSONValue] = [:], file: (param: String, url: URL)? = nil, timeout: Double = 40,
               apply: ((JSONValue) -> Void)? = nil) async throws -> JSONValue {
         if socket == nil { try await connected() }
-        guard let ws = socket else { throw HermesError.unreachable(host: host, reason: "The live connection dropped.") }
         nextCall += 1
         let id = nextCall
+        let mark = UUID().uuidString
+        var params = params
+        if let file { params[file.param] = .string(mark) }
         let frame: JSONValue = .object(["jsonrpc": .string("2.0"), "id": .number(Double(id)), "method": .string(method), "params": .object(params)])
-        let text = String(decoding: try JSONEncoder().encode(frame), as: UTF8.self)
+        var text = String(decoding: try JSONEncoder().encode(frame), as: UTF8.self)
+        if let file { text = try await Self.put(file.url, at: mark, in: text) }
+        guard let ws = socket else { throw HermesError.unreachable(host: host, reason: "The live connection dropped.") }
+        if file != nil { uploading += 1 }
+        defer { if file != nil { uploading -= 1 } }
         let timer = Task {
-            try await Task.sleep(for: .seconds(timeout))
+            // What waits behind a file gets its time once that is through.
+            repeat { try await Task.sleep(for: .seconds(timeout)) } while file == nil && self.uploading > 0
             self.fail(id, HermesError.unreachable(host: self.host, reason: "The gateway didn’t answer in time."))
         }
         defer { timer.cancel() }
-        return try await withCheckedThrowingContinuation { c in
-            waiting[id] = Waiting(continuation: c, apply: apply)
-            Task {
-                do { try await ws.send(.string(text)) } catch {
-                    self.fail(id, HermesError.unreachable(host: self.host, reason: "The live connection dropped."))
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { c in
+                waiting[id] = Waiting(continuation: c, apply: apply)
+                // Only a file is given up on: anything else is a moment's wait for knowing whether it arrived.
+                if file != nil, Task.isCancelled { return fail(id, HermesError.cancelled) }
+                Task {
+                    do { try await ws.send(.string(text)) } catch {
+                        self.fail(id, HermesError.unreachable(host: self.host, reason: "The live connection dropped."))
+                    }
                 }
             }
+        } onCancel: {
+            if file != nil { Task { await self.fail(id, HermesError.cancelled) } }
         }
+    }
+
+    /// Base64 needs no escaping, so it goes straight into the encoded frame.
+    @concurrent private nonisolated static func put(_ file: URL, at mark: String, in frame: String) async throws -> String {
+        let parts = frame.components(separatedBy: mark)
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        var out = Data()
+        out.reserveCapacity(frame.utf8.count + data.count / 3 * 4 + 64)
+        out.append(Data((parts[0] + "data:application/octet-stream;base64,").utf8))
+        out.append(data.base64EncodedData())
+        out.append(Data(parts[1].utf8))
+        return String(decoding: out, as: UTF8.self)
     }
 
     private func fail(_ id: Int, _ error: Error) { waiting.removeValue(forKey: id)?.continuation.resume(throwing: error) }

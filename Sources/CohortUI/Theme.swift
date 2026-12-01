@@ -44,13 +44,14 @@ public enum BubbleColor: String, CaseIterable, Identifiable, Sendable {
 
 /// What sits behind the chat transcript.
 public enum ChatBackground: String, CaseIterable, Identifiable, Sendable {
-    case none, botTint, aurora, sunset, ocean, meadow, graphite, custom
+    case translucent, none, botTint, aurora, sunset, ocean, meadow, graphite, custom
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .none: String(localized: "None")
+        case .translucent: String(localized: "Translucent")
+        case .none: String(localized: "Solid")
         case .botTint: String(localized: "Bot Colour")
         case .aurora: String(localized: "Aurora")
         case .sunset: String(localized: "Sunset")
@@ -81,6 +82,10 @@ public final class AppearanceSettings {
     public var notifications: Bool { didSet { defaults.set(notifications, forKey: "notifications") } }
     /// Mask names, contact details, addresses, hostnames and keys, for taking screenshots.
     public var hidePersonalInfo: Bool { didSet { defaults.set(hidePersonalInfo, forKey: "hidePersonalInfo") } }
+    /// Point size of messages and what you type.
+    public var textSize: Double { didSet { defaults.set(textSize, forKey: "textSize") } }
+    static let textSizes: ClosedRange<Double> = 11...22
+    static let normalTextSize: Double = 13
     public private(set) var customImage: NSImage?
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -90,15 +95,17 @@ public final class AppearanceSettings {
         self.defaults = defaults
         self.directory = directory
         bubbleColor = BubbleColor(rawValue: defaults.string(forKey: "bubbleColor") ?? "") ?? .blue
-        background = ChatBackground(rawValue: defaults.string(forKey: "chatBackground") ?? "") ?? .none
+        background = ChatBackground(rawValue: defaults.string(forKey: "chatBackground") ?? "") ?? .translucent
         backgroundDim = defaults.object(forKey: "chatBackgroundDim") as? Double ?? 0.35
+        textSize = (defaults.object(forKey: "textSize") as? Double).map { min(max($0, Self.textSizes.lowerBound), Self.textSizes.upperBound) }
+            ?? Self.normalTextSize
         showLinkIcons = defaults.object(forKey: "showLinkIcons") as? Bool ?? false
         loadWebMedia = defaults.object(forKey: "loadWebMedia") as? Bool ?? false
         notifications = defaults.object(forKey: "notifications") as? Bool ?? true
         hidePersonalInfo = defaults.bool(forKey: "hidePersonalInfo")
         backgroundReplies = defaults.object(forKey: "backgroundReplies") as? Bool ?? true
         if let url = customImageURL { customImage = NSImage(contentsOf: url) }
-        if background == .custom && customImage == nil { background = .none }
+        if background == .custom && customImage == nil { background = .translucent }
     }
 
     private var customImageURL: URL? { directory?.appending(path: "chat-background.png") }
@@ -119,11 +126,22 @@ public final class AppearanceSettings {
     }
 
     public func userBubble(bot: Color) -> Color { bubbleColor.color(bot: bot) }
-    public var hasBackground: Bool { background != .none }
+    /// A picture or gradient behind the chat, which Dim fades.
+    var hasWallpaper: Bool { background != .none && background != .translucent }
+
+    /// What an agent's bubbles are filled with.
+    var receivedBubble: AnyShapeStyle {
+        switch background {
+        // A system fill, so the bubble picks up what's behind the window and follows Increase Contrast.
+        case .translucent: AnyShapeStyle(.fill.secondary)
+        case .none: AnyShapeStyle(Color.receivedBubble)
+        default: AnyShapeStyle(Color.receivedBubbleOnWallpaper)
+        }
+    }
 }
 
-/// The chat backdrop. Like Messages, the default is the plain content colour: white in light
-/// mode, near-black in dark. Wallpapers (as in WhatsApp) are pastel in light mode and deep,
+/// The chat backdrop. By default there is none: the window's own material shows through. Solid is the
+/// plain content colour, white in light mode and near-black in dark. Wallpapers (as in WhatsApp) are pastel in light mode and deep,
 /// low-saturation tones in dark mode, so bubbles and text stay crisp on either.
 struct ChatBackdrop: View {
     let style: ChatBackground
@@ -134,15 +152,19 @@ struct ChatBackdrop: View {
 
     var body: some View {
         ZStack {
-            Color.chatBackground
-            content.opacity(1 - dim * 0.8)
+            if style == .translucent {
+                Color.clear
+            } else {
+                Color.chatBackground
+                content.opacity(1 - dim * 0.8)
+            }
         }
         .accessibilityHidden(true)
     }
 
     @ViewBuilder private var content: some View {
         switch style {
-        case .none: EmptyView()
+        case .translucent, .none: EmptyView()
         case .custom:
             if let image {
                 Image(nsImage: image).resizable().scaledToFill()
@@ -172,7 +194,41 @@ struct ChatBackdrop: View {
         case .ocean: return [.cyan, .blue, .indigo, .teal, .cyan, .blue, .blue, .indigo, .cyan]
         case .meadow: return [.mint, .green, .yellow, .green, .mint, .teal, .yellow, .green, .mint]
         case .graphite: return [.gray, .secondary, .gray, .secondary, .gray, .secondary, .gray, .secondary, .gray]
-        case .none, .custom: return Array(repeating: .clear, count: 9)
+        case .translucent, .none, .custom: return Array(repeating: .clear, count: 9)
+        }
+    }
+}
+
+extension View {
+    /// The standard window material, letting the desktop through behind the chat. The system makes it
+    /// solid for Reduce Transparency and in windows that aren't in front.
+    func cohortWindow(_ appearance: AppearanceSettings) -> some View {
+        containerBackground(for: .window) {
+            if appearance.background == .translucent { WindowMaterial() } else { Color(nsColor: .windowBackgroundColor) }
+        }
+    }
+}
+
+/// AppKit's material for exactly this: under a window's own content.
+struct WindowMaterial: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .underWindowBackground
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+}
+
+/// A drawing of the translucent window for Settings, where there's no desktop to see through to.
+struct TranslucentSample: View {
+    var body: some View {
+        ZStack {
+            MeshGradient(width: 2, height: 2, points: [[0, 0], [1, 0], [0, 1], [1, 1]],
+                         colors: [.blue, .cyan, .purple, .orange])
+            Rectangle().fill(.regularMaterial)
         }
     }
 }

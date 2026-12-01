@@ -41,13 +41,31 @@ public protocol HermesTransport: AnyObject, Sendable {
     func steer(_ runID: String, text: String) async throws
     func stopRun(_ runID: String) async
     func resolveUnknownRun(_ status: HermesClient.RunStatus, runID: String) async throws
+
+    /// What can be run by typing `/name`. Empty where the server runs none.
+    func slashCommands() async throws -> [SlashCommand]
+    func runSlash(_ line: SlashLine, skill: Bool, sessionID: String) async throws -> SlashOutcome
+    /// Take back the newest of your messages (`row`) and everything after it.
+    func undo(sessionID: String, row: String) async throws
+    func compress(sessionID: String, focus: String) async throws -> String
     /// The bytes of a picture on the server, as a `data:` URL. Nil where there's no way to read one.
     func picture(atPath path: String) async -> String?
+    /// Download a file from the server to a temporary file.
+    func file(atPath path: String) async throws -> URL
+    /// Put a file where the agent can use it. Answers its path on the server.
+    func upload(_ file: URL, name: String, sessionID: String) async throws -> String
 }
 
 extension HermesTransport {
     public func changes() async -> AsyncStream<Void>? { nil }
     public func picture(atPath path: String) async -> String? { nil }
+    public func file(atPath path: String) async throws -> URL { throw HermesError.unsupported(feature: "file downloads", serverVersion: nil) }
+    // An API key has no route for these.
+    public func upload(_ file: URL, name: String, sessionID: String) async throws -> String { throw HermesError.unsupported(feature: "sending files", serverVersion: nil) }
+    public func slashCommands() async throws -> [SlashCommand] { [] }
+    public func runSlash(_ line: SlashLine, skill: Bool, sessionID: String) async throws -> SlashOutcome { throw HermesError.unsupported(feature: "slash commands", serverVersion: nil) }
+    public func undo(sessionID: String, row: String) async throws { throw HermesError.unsupported(feature: "slash commands", serverVersion: nil) }
+    public func compress(sessionID: String, focus: String) async throws -> String { throw HermesError.unsupported(feature: "slash commands", serverVersion: nil) }
     public func listSessions(limit: Int) async throws -> HermesSessionList {
         try await listSessions(limit: limit, offset: 0, source: nil, title: nil)
     }

@@ -453,6 +453,7 @@ public struct MessageWrapper: Equatable, Sendable {
 
     public static func parse(_ raw: String) -> MessageWrapper {
         let text = GatewayFraming.strip(raw)
+        if let typed = SkillMessage.typed(text) { return .init(kind: .plain, body: typed) }
         let cronPrefix = "[Cron delivery: "
         if text.hasPrefix(cronPrefix) {
             let afterPrefix = text.index(text.startIndex, offsetBy: cronPrefix.count)

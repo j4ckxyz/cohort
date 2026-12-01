@@ -201,6 +201,7 @@ enum SyntaxHighlighter {
 
 /// A fenced code block in a message.
 struct CodeBlockView: View {
+    @Environment(AppModel.self) private var model
     let language: String?
     let code: String
     @State private var copied = false
@@ -230,7 +231,7 @@ struct CodeBlockView: View {
             Divider()
             ScrollView(.horizontal) {
                 Text(SyntaxHighlighter.attributed(code, language: language))
-                    .font(.system(.callout, design: .monospaced))
+                    .font(.system(size: model.appearance.textSize - 1, design: .monospaced))
                     .foregroundStyle(Color.primary)
                     .textSelection(.enabled)
                     .fixedSize()

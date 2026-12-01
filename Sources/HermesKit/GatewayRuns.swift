@@ -726,17 +726,19 @@ extension GatewayConnection {
     }
 
     /// A webapp edit, fenced by the chat's revision; someone else's edit in between is retried once.
-    private func mutate(_ profile: String, _ stored: String, _ operation: String, _ payload: [String: JSONValue]) async throws {
-        for attempt in 0..<2 {
+    @discardableResult
+    func mutate(_ profile: String, _ stored: String, _ operation: String, _ payload: [String: JSONValue], timeout: Double = 40) async throws -> JSONValue {
+        var attempt = 0
+        while true {
             let fence = try await json("GET", "/api/sessions/\(HermesEndpoint.encodeSegment(stored))/mutation-snapshot", query: [.init(name: "profile", value: profile)])
             do {
-                try await call("session.mutate", [
+                return try await call("session.mutate", [
                     "session_id": .string(stored), "profile": .string(profile), "request_id": .string(UUID().uuidString),
                     "expected_revision": fence["runtime_revision"], "expected_generation": fence["runtime_generation"],
-                    "operation": .string(operation), "payload": .object(payload)])
-                return
+                    "operation": .string(operation), "payload": .object(payload)], timeout: timeout)
             } catch let refusal as GatewayRefusal {
                 guard attempt == 0, ["revision_conflict", "stale_generation"].contains(refusal.reason ?? refusal.message) else { throw refusal }
+                attempt += 1
             }
         }
     }

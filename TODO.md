@@ -25,7 +25,7 @@ L=/Library/Developer/CommandLineTools/Library/Developer/usr/lib
 swift test -Xswiftc -F$F -Xlinker -F$F -Xlinker -rpath -Xlinker $F -Xlinker -rpath -Xlinker $L
 ```
 
-Add `--disable-keychain` if it hangs. 130 tests in 19 suites pass (36 at the audit).
+Add `--disable-keychain` if it hangs. 179 tests in 25 suites pass (36 at the audit).
 
 ## Decisions for the owner
 
@@ -135,9 +135,9 @@ Design once behind the transport interface. Effort is a rough S/M/L.
 | 3 | Model and reasoning picker | `GET /api/model/options`, `POST /api/sessions/{id}/model`, `model_options` | `model.options` | M |
 | 3 | Tokens and cost | fields in session rows | check | S |
 | 3 | Skills and toolsets list | `GET /v1/skills`, `/v1/toolsets` | check | S |
-| 4 | Quick chat hotkey, menu bar item | client-only | client-only | M |
-| 4 | Voice input, command palette, pop-out chats, export, deep links | client-only | client-only | M |
-| 4 | Edit/regenerate, slash commands, file upload, file browser, profile/SOUL editing | not available | yes | L |
+| 4 | Quick chat hotkey (built: Mini Chat), menu bar item | client-only | client-only | M |
+| 4 | Voice input, command palette, pop-out chats (built), export, deep links | client-only | client-only | M |
+| 4 | Edit/regenerate (`/undo`, `/retry` built), slash commands (built), file upload (built), file browser, profile/SOUL editing | not available | yes | L |
 | 5 | Shortcuts, Spotlight, Share extension, widgets (not found in either rival) | client-only | client-only | M-L |
 
 API details worth knowing `[H]`:

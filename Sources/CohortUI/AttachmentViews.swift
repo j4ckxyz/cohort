@@ -1,6 +1,7 @@
 import AppKit
 import HermesKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Attachments waiting in the composer, in a row above the text field.
 struct AttachmentStrip: View {
@@ -60,8 +61,34 @@ private struct AttachmentChip: View {
                 if case .image(_, let file, _) = attachment.payload {
                     Button("Open") { NSWorkspace.shared.open(file) }
                 }
+                if let file = attachment.upload?.url {
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                }
                 Button("Remove", role: .destructive, action: remove)
             }
+    }
+
+    private var isArchive: Bool {
+        UTType(filenameExtension: (attachment.name as NSString).pathExtension)?.conforms(to: .archive) == true
+    }
+
+    private var symbol: String {
+        switch attachment.kind {
+        case .image: "photo.fill"
+        case .video: "film.fill"
+        case .audio: "waveform"
+        case .file: "chevron.left.forwardslash.chevron.right"
+        default: isArchive ? "doc.zipper" : "doc.text.fill"
+        }
+    }
+
+    private var tint: Color {
+        switch attachment.kind {
+        case .video: .purple
+        case .audio: .pink
+        case .file: .indigo
+        default: isArchive ? .brown : .blue
+        }
     }
 
     @ViewBuilder private var content: some View {
@@ -80,10 +107,9 @@ private struct AttachmentChip: View {
             .onTapGesture(count: 2) { NSWorkspace.shared.open(file) }
             .accessibilityElement()
             .accessibilityLabel("Picture: \(attachment.name)")
-        case .document:
+        case .document, .file:
             HStack(spacing: 8) {
-                GlassSymbol(systemName: attachment.kind == .file ? "chevron.left.forwardslash.chevron.right" : "doc.text.fill",
-                            tint: attachment.kind == .file ? .indigo : .blue, size: 32, squircle: true)
+                GlassSymbol(systemName: symbol, tint: tint, size: 32, squircle: true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(attachment.name)
                         .font(.callout.weight(.medium))
@@ -108,6 +134,7 @@ private struct AttachmentChip: View {
 /// Shown over the chat while files are dragged onto it.
 struct DropHighlight: View {
     let tint: Color
+    var anyFile = false
 
     var body: some View {
         RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -117,7 +144,7 @@ struct DropHighlight: View {
                 VStack(spacing: 8) {
                     Image(systemName: "paperclip").font(.system(size: 30, weight: .medium))
                     Text("Drop to Attach").font(.title3.weight(.semibold))
-                    Text("Pictures, PDFs, documents and text files")
+                    Text(anyFile ? "Any file, up to \(AttachmentLoader.byteString(OutgoingMessage.maxFileBytes))" : "Pictures, PDFs, documents and text files")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 .foregroundStyle(tint)

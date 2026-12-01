@@ -3,9 +3,10 @@ import SwiftUI
 
 struct DetailView: View {
     @Environment(AppModel.self) private var model
+    let item: SidebarItem?
 
     var body: some View {
-        if let item = model.selection, let agent = model.agent(item.agentID) {
+        if let item, let agent = model.agent(item.agentID) {
             if agent.needsKey {
                 NeedsKeyView(agent: agent)
             } else if agent.needsSignIn {
@@ -122,6 +123,7 @@ struct AgentErrorView: View {
 
 struct ConversationView: View {
     @Environment(AppModel.self) private var model
+    @Environment(WindowState.self) private var window: WindowState?
     @Bindable var conversation: ConversationState
     @FocusState private var composerFocused: Bool
     @State private var dropTargeted = false
@@ -129,6 +131,8 @@ struct ConversationView: View {
     @State private var atBottom = true
     /// You're scrolling right now.
     @State private var scrolling = false
+    /// The height messages are shown in, between the toolbar and the composer.
+    @State private var viewport: CGFloat = 0
     private var following: Bool { atBottom && !scrolling }
 
     var body: some View {
@@ -151,7 +155,7 @@ struct ConversationView: View {
                         .padding(.vertical, 4)
                     }
                     if conversation.items.isEmpty && conversation.phase != .loading {
-                        EmptyConversation(agent: agent)
+                        EmptyConversation(agent: agent, anyFile: conversation.takesAnyFile)
                     }
                     ForEach(Array(conversation.items.enumerated()), id: \.element.id) { index, item in
                         if let header = dateHeader(at: index) {
@@ -201,8 +205,11 @@ struct ConversationView: View {
                 .padding(.horizontal, 20)
                 .padding(.top, 12)
                 .frame(maxWidth: 820)
-                .frame(maxWidth: .infinity)
+                // Never shorter than the space it's shown in. Otherwise the scroll view fills the gap with
+                // a top inset to push a short chat down, and macOS draws the toolbar's backdrop over all of it.
+                .frame(maxWidth: .infinity, minHeight: viewport, alignment: conversation.items.isEmpty ? .center : .bottom)
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
             .overlay {
                 if conversation.phase == .loading { ProgressView() }
             }
@@ -266,7 +273,7 @@ struct ConversationView: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .onDrop(of: [.fileURL, .image], isTargeted: $dropTargeted) { providers in
+        .onDrop(of: [.fileURL, .image, .pdf, .audiovisualContent, .archive], isTargeted: $dropTargeted) { providers in
             guard agent.server != nil, !conversation.isReadOnly else { return false }
             conversation.attach(providers)
             composerFocused = true
@@ -274,7 +281,7 @@ struct ConversationView: View {
         }
         .overlay {
             if dropTargeted && agent.server != nil && !conversation.isReadOnly {
-                DropHighlight(tint: model.appearance.userBubble(bot: agent.tint))
+                DropHighlight(tint: model.appearance.userBubble(bot: agent.tint), anyFile: conversation.takesAnyFile)
             }
         }
         .animation(.smooth(duration: 0.15), value: dropTargeted)
@@ -288,7 +295,15 @@ struct ConversationView: View {
         .navigationTitle(agent.displayName)
         .navigationSubtitle(model.shown(conversation.title))
         .task(id: agent.connection == .connected) { await conversation.opened() }
-        .onAppear { composerFocused = true }
+        .onAppear {
+            composerFocused = true
+            window?.chat = conversation
+            if window?.isMain == false { model.windowOpened(conversation) }
+        }
+        .onDisappear {
+            if window?.chat === conversation { window?.chat = nil }
+            if window?.isMain == false { model.windowClosed(conversation) }
+        }
     }
 
     private func dateHeader(at index: Int) -> String? {
@@ -302,17 +317,20 @@ struct ConversationView: View {
 
 private struct EmptyConversation: View {
     let agent: AgentState
+    let anyFile: Bool
 
     var body: some View {
         VStack(spacing: 10) {
             AgentAvatar(agent: agent, size: 64)
             Text(agent.displayName).font(.title2.weight(.semibold))
             Text("Send a message to start a new chat.").foregroundStyle(.secondary)
-            Text("Drop in pictures, PDFs and documents, or paste a screenshot, to share them.")
-                .font(.callout).foregroundStyle(.tertiary)
+            Text(anyFile ? "Drop in any files, or paste a screenshot, to share them."
+                         : "Drop in pictures, PDFs and documents, or paste a screenshot, to share them.")
+                .font(.callout).foregroundStyle(.secondary)
         }
+        .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
-        .padding(.top, 80)
+        .padding(.vertical, 20)
     }
 }
 
@@ -349,6 +367,8 @@ struct MessageRow: View {
     var body: some View {
         if let event = item.event {
             EventLine(event: event, date: item.date)
+        } else if let result = item.command {
+            CommandResultView(item: item, result: result, conversation: conversation)
         } else {
             message
         }
@@ -411,7 +431,7 @@ struct MessageRow: View {
             if item.text.isEmpty {
                 TypingIndicator()
             } else {
-                RichText(text: item.text)
+                RichText(text: item.text).font(.system(size: theme.textSize))
             }
         }
         .padding(.horizontal, 14)
@@ -423,7 +443,7 @@ struct MessageRow: View {
             if isUser {
                 shape.fill(fill.gradient)
             } else {
-                shape.fill(theme.hasBackground ? Color.receivedBubbleOnWallpaper : Color.receivedBubble)
+                shape.fill(theme.receivedBubble)
             }
         }
         .overlay {
@@ -603,7 +623,7 @@ struct ToolActivityView: View {
                         ToolRow(tool: tool, open: CohortDebug.expandToolDetails && index == 1)
                     }
                 }
-                .background(.background.secondary, in: .rect(cornerRadius: 12, style: .continuous))
+                .background(.fill.quaternary, in: .rect(cornerRadius: 12, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.separator, lineWidth: 0.5))
                 .frame(maxWidth: 600, alignment: .leading)
                 .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .topLeading)))
@@ -817,9 +837,11 @@ extension Banner where Actions == EmptyView {
 
 struct Composer: View {
     @Environment(AppModel.self) private var model
+    @Environment(WindowState.self) private var window: WindowState?
     @Bindable var conversation: ConversationState
     var focused: FocusState<Bool>.Binding
     @State private var importing = false
+    @State private var menu = SlashMenu()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -836,19 +858,29 @@ struct Composer: View {
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut("a", modifiers: [.command, .shift])
                 .disabled(conversation.agent.server == nil)
-                .help("Attach Files… (⇧⌘A)\nPictures, PDFs, documents and text files. You can also paste or drop them here.")
+                .help(conversation.takesAnyFile
+                      ? "Attach Files… (⇧⌘A)\nAny files or folders. You can also paste or drop them here."
+                      : "Attach Files… (⇧⌘A)\nPictures, PDFs, documents and text files. You can also paste or drop them here.")
                 .accessibilityLabel("Attach Files")
                 if conversation.agent.server?.canPickModel == true { ModelMenu(conversation: conversation) }
                 TextField(conversation.canSteer ? "Add instructions while \(conversation.agent.displayName) works" : "Message \(conversation.agent.displayName)", text: $conversation.draftText, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...8)
+                    .font(.system(size: model.appearance.textSize))
                     .focused(focused)
                     .onSubmit(send)
+                    .slashKeys(menu, pick: complete)
                     .padding(.vertical, 4)
                     .accessibilityLabel("Message")
-                if canSteer {
+                if canRun, conversation.isBusy {
+                    Button(action: send) {
+                        GlassSymbol(systemName: "arrow.up", tint: model.appearance.userBubble(bot: conversation.agent.tint), size: 26)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Run Command (Return)")
+                    .accessibilityLabel("Run Command")
+                } else if canSteer {
                     Button(action: conversation.steer) {
                         GlassSymbol(systemName: "arrow.turn.down.right", tint: model.appearance.userBubble(bot: conversation.agent.tint), size: 26)
                     }
@@ -862,7 +894,6 @@ struct Composer: View {
                                     size: 26, glyphScale: 0.36)
                     }
                     .buttonStyle(.plain)
-                    .keyboardShortcut(".", modifiers: .command)
                     .help("Stop (⌘.)")
                     .accessibilityLabel("Stop")
                 } else {
@@ -910,11 +941,32 @@ struct Composer: View {
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
         .background { PasteInterceptor(handle: paste) }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+        .overlay(alignment: .top) {
+            // Nothing tall, so the menu grows up from the composer's top edge.
+            Color.clear.frame(height: 0).overlay(alignment: .bottom) {
+                if menu.isOpen {
+                    SlashMenuList(menu: menu, tint: conversation.agent.tint, pick: pick)
+                        .glassEffect(.regular, in: .rect(cornerRadius: 14))
+                        .padding(.horizontal, 20)
+                        .frame(maxWidth: 820)
+                        .transition(.opacity)
+                }
+            }
+        }
+        .animation(.smooth(duration: 0.12), value: menu.isOpen)
+        .onChange(of: conversation.draftText, initial: true) { updateMenu() }
+        .onChange(of: conversation.agent.commands) { updateMenu() }
+        .onChange(of: window?.attaching) {
+            guard window?.attaching == true else { return }
+            window?.attaching = false
+            importing = true
+        }
+        .onChange(of: conversation.isBusy) { updateMenu() }
+        .fileImporter(isPresented: $importing, allowedContentTypes: conversation.takesAnyFile ? [.item, .folder] : [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { conversation.attach(urls) }
             focused.wrappedValue = true
         }
-        .fileDialogMessage("Attach pictures, PDFs, documents or text files")
+        .fileDialogMessage(conversation.takesAnyFile ? "Attach any files or folders" : "Attach pictures, PDFs, documents or text files")
         .fileDialogConfirmationLabel("Attach")
     }
 
@@ -926,7 +978,37 @@ struct Composer: View {
             && !conversation.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var canRun: Bool { conversation.typedCommand != nil }
+
+    private func updateMenu() {
+        let text = conversation.draftText
+        if text.hasPrefix("/") {
+            Task {
+                await model.loadCommands(conversation.agent)
+                if text.lowercased().hasPrefix("/model") { await model.loadModelOptions(conversation.agent) }
+                menu.update(conversation.draftText, conversation.slashCommands)
+            }
+        }
+        menu.update(text, text.hasPrefix("/") ? conversation.slashCommands : [])
+    }
+
+    /// Tab: fill in the rest, ready for what follows.
+    private func complete(_ s: SlashSuggestion) {
+        conversation.draftText = s.line + (s.option == nil && s.command.takesArgument ? " " : "")
+        focused.wrappedValue = true
+    }
+
+    /// Return or a click: run it, or fill it in if it needs more.
+    private func pick(_ s: SlashSuggestion) {
+        if s.isOpenEnded { return complete(s) }
+        conversation.draftText = s.line
+        conversation.send()
+        focused.wrappedValue = true
+    }
+
     private func send() {
+        if menu.isOpen, let s = menu.current { return pick(s) }
+        if canRun { return conversation.send() }
         if conversation.isBusy {
             if canSteer { conversation.steer() }
         } else if canSend { conversation.send() }

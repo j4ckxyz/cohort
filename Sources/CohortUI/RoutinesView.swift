@@ -222,7 +222,7 @@ private struct RoutineCard: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, minHeight: 128, alignment: .topLeading)
-        .background(.background.secondary, in: .rect(cornerRadius: 14, style: .continuous))
+        .background(.fill.quaternary, in: .rect(cornerRadius: 14, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(hovering ? AnyShapeStyle(tint.opacity(0.6)) : AnyShapeStyle(.separator), lineWidth: hovering ? 1.5 : 0.5)

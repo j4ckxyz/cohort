@@ -32,8 +32,9 @@
 	<string>NSApplication</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<!-- Stays running with its window closed, so it can notify you and answer the mini chat's shortcut. -->
 	<key>NSSupportsAutomaticTermination</key>
-	<true/>
+	<false/>
 	<key>NSSupportsSuddenTermination</key>
 	<false/>
 	<key>NSAppTransportSecurity</key>
