@@ -20,7 +20,7 @@ Used by Tests/CohortUITests.
 Keys: default=mock-default-key-0001  helix=mock-helix-key-0002  sidequest-content=mock-sidequest-key-03
       ops-bot has none. GET /api/status (no auth) lists profiles like the dashboard's public status.
 """
-import argparse, base64, json, os, re, shutil, subprocess, sys, threading, time, uuid
+import argparse, base64, json, os, re, shutil, socketserver, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # What the server should get wrong. Changed at runtime with POST /_mock/set.
@@ -642,6 +642,13 @@ def make_media(d):
         if not os.path.exists(out) and ff:
             subprocess.run([ff, "-loglevel", "error", "-y", *args, out], check=False)
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # Not HTTPServer's: it looks this machine's name up, which takes 35 s on GitHub's Macs.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=18642)
@@ -654,7 +661,7 @@ if __name__ == "__main__":
     ap.add_argument("--media-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "mock-media"))
     ARGS = ap.parse_args()
     if not ARGS.no_media: make_media(ARGS.media_dir)
-    server = ThreadingHTTPServer(("127.0.0.1", ARGS.port), H)
+    server = Server(("127.0.0.1", ARGS.port), H)
     ARGS.port = server.server_address[1]
     print("mock hermes on :%d legacy=%s" % (ARGS.port, ARGS.legacy), flush=True)
     if ARGS.with_parent:

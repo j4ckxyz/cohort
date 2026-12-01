@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import struct
+import socketserver
 import sys
 import threading
 import time
@@ -482,6 +483,11 @@ for source, title in (("discord", "Server plans"), ("api_server", "Older chat"))
 
 
 class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # Not HTTPServer's: it looks this machine's name up, which takes 35 s on GitHub's Macs.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
     daemon_threads = True
 
     def handle_error(self, *a):
