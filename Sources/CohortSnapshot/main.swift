@@ -6,7 +6,7 @@ import SwiftUI
 
 // cohort-snapshot — renders the real Cohort views to PNGs without ever showing a window.
 //
-//   cohort-snapshot --out DIR [--mock URL] [--legacy URL] [--env .env] [--only name,name]
+//   cohort-snapshot --out DIR [--mock URL] [--legacy URL] [--gateway URL] [--env .env] [--only name,name]
 //
 // Nothing ever appears on screen: the process uses the `.prohibited` activation policy (no Dock
 // icon, never takes focus) and each window is ordered in *below the desktop wallpaper* with mouse
@@ -23,6 +23,7 @@ func opt(_ name: String) -> String? {
 let outDir = URL(fileURLWithPath: opt("--out") ?? "snapshots")
 let mockURL = opt("--mock")
 let legacyURL = opt("--legacy")
+let gatewayURL = opt("--gateway")   // Scripts/mock_hermes_gateway.py
 let envPath = opt("--env")
 let only = opt("--only").map { Set($0.split(separator: ",").map(String.init)) }
 try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
@@ -487,6 +488,19 @@ func run() async {
         await m.connectAll()
         m.selection = .agent(m.agents[0].id)
         await render("08-legacy-server", RootView(), model: m, size: mainSize)
+    }
+
+    if let gatewayURL {
+        await render("60-add-agent", ConnectPreview(), model: freshModel(), size: CGSize(width: 480, height: 400))
+        await render("61-add-agent-key", ConnectPreview(method: .key), model: freshModel(), size: CGSize(width: 480, height: 400))
+        await render("62-sign-in-error", ConnectPreview(method: .password, error: .signInRejected), model: freshModel(), size: CGSize(width: 480, height: 460))
+        let g = freshModel()
+        do { try await g.signIn(address: gatewayURL, username: "admin", password: "mock-password") } catch { print("  gateway: \(error)") }
+        await render("63-gateway", RootView(), model: g, size: mainSize)
+        await render("64-gateway-inspector", RootView(), model: g, size: CGSize(width: 1180, height: 1100))
+        await render("65-gateway-new-bot", NewBotSheet(name: "Research Assistant"), model: g, size: CGSize(width: 500, height: 420))
+        for a in g.agents { a.connection = .failed(.signInExpired) }
+        await render("66-signed-out", RootView(), model: g, size: mainSize)
     }
 
     // 4. The real server from .env.

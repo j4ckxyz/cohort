@@ -164,7 +164,7 @@ struct GeneralSettingsPane: View {
                 Toggle(isOn: $appearance.backgroundReplies) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Keep replies going in the background")
-                        Text("Your agent finishes a reply on the server even if you switch chats, lose your connection or quit Cohort. Hermes doesn’t send pictures your agent attaches with these replies, so those show as files. Turn this off to see them inline, with replies stopping if Cohort quits.")
+                        Text("Your agent finishes a reply on the server even if you switch chats, lose your connection or quit Cohort. With an API key, Hermes doesn’t send pictures your agent attaches with these replies, so those show as files. Turn this off to see them inline, with replies stopping if Cohort quits. When you’re signed in with a username and password, replies always keep going and pictures show.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -180,7 +180,7 @@ struct GeneralSettingsPane: View {
             }
             Section("Updates") {
                 LabeledContent("New messages") {
-                    Text("Checked every few seconds while Cohort is open")
+                    Text(model.agents.contains { $0.account.signIn == nil } ? "Checked every few seconds while Cohort is open" : "Announced by your server as they arrive")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -437,18 +437,18 @@ struct AdvancedSettingsPane: View {
 
             Section {
                 LabeledContent {
-                    Button("Connect Manually…") { connecting = true }
+                    Button("Connect…") { connecting = true }
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Another server or profile")
-                        Text("Enter a Hermes API server address, profile and API key yourself.")
+                        Text("Sign in to a Hermes server, or connect with an API key.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 LabeledContent {
                     Button("Setup Help…") { helping = true }
                 } label: {
-                    Text("Enabling the Hermes API server")
+                    Text("Setting up Hermes for Cohort")
                 }
             } header: {
                 Text("Connections")
@@ -467,7 +467,9 @@ struct AdvancedSettingsPane: View {
     }
 
     @ViewBuilder private func status(_ agent: AgentState) -> some View {
-        if agent.needsKey {
+        if agent.needsSignIn {
+            Label("Signed out", systemImage: "lock.fill").labelStyle(.titleAndIcon).font(.caption).foregroundStyle(.secondary)
+        } else if agent.needsKey {
             Label("Needs key", systemImage: "lock.fill").labelStyle(.titleAndIcon).font(.caption).foregroundStyle(.secondary)
         } else if agent.connection.error != nil {
             Label("Offline", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)

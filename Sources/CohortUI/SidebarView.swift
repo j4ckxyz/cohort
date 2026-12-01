@@ -60,7 +60,7 @@ struct SidebarView: View {
         ) { agent in
             Button("Remove Agent", role: .destructive) { model.removeAgent(agent) }
         } message: { _ in
-            Text("The agent and its chats stay on your Hermes server. Only this Mac forgets the connection and its API key.")
+            Text("The agent and its chats stay on your Hermes server. Only this Mac forgets it.")
         }
     }
 
@@ -128,7 +128,11 @@ struct SidebarView: View {
         Button("Rename…") { renaming = agent }
         Button("Choose Picture…") { avatarPicking = agent }
         if agent.customAvatar != nil { Button("Use Default Picture") { model.setAvatar(agent, from: nil) } }
-        Button(agent.needsKey ? "Add API Key…" : "Change API Key…") { keyEditing = agent }
+        if agent.account.signIn != nil {
+            Button("Sign In Again…") { keyEditing = agent }
+        } else {
+            Button(agent.needsKey ? "Add API Key…" : "Change API Key…") { keyEditing = agent }
+        }
         Button("Reconnect") { Task { await model.connect(agent) } }
         Divider()
         Button("Remove Agent…", role: .destructive) { removing = agent }
@@ -157,12 +161,17 @@ private struct ConnectionSummary: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let failed = model.agents.filter { $0.connection.error != nil && !$0.needsKey }.count
+        let failed = model.agents.filter { $0.connection.error != nil && !$0.isLocked }.count
+        let signedOut = model.agents.contains(where: \.needsSignIn)
         let locked = model.agents.filter(\.needsKey).count
         let connecting = model.agents.contains { $0.connection == .connecting }
         Group {
             if connecting {
                 ProgressView().controlSize(.small)
+            } else if signedOut {
+                Label("Signed out", systemImage: "lock.fill")
+                    .foregroundStyle(.orange)
+                    .help("Select one of your bots to sign in again.")
             } else if failed > 0 {
                 Label("\(failed) offline", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
@@ -197,8 +206,8 @@ struct AgentRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel(expanded ? "Hide chats" : "Show chats")
             AgentAvatar(agent: agent, size: 34, working: working)
-                .saturation(agent.needsKey ? 0.2 : 1)
-                .opacity(agent.needsKey ? 0.7 : 1)
+                .saturation(agent.isLocked ? 0.2 : 1)
+                .opacity(agent.isLocked ? 0.7 : 1)
                 .overlay(alignment: .bottomTrailing) { statusDot }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline) {
@@ -236,6 +245,7 @@ struct AgentRow: View {
         switch agent.connection {
         case .connecting where agent.server == nil: return String(localized: "Connecting…")
         case .failed where agent.needsKey: return String(localized: "Needs API key")
+        case .failed where agent.needsSignIn: return String(localized: "Signed out")
         case .failed(let e): return e.errorDescription ?? "Offline"
         default:
             if let p = agent.latest?.preview?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
@@ -247,7 +257,7 @@ struct AgentRow: View {
     }
 
     @ViewBuilder private var statusDot: some View {
-        if agent.needsKey {
+        if agent.isLocked {
             Image(systemName: "lock.circle.fill")
                 .symbolRenderingMode(.palette)
                 .foregroundStyle(.white, .gray)
@@ -424,6 +434,19 @@ private struct KeySheet: View {
     @State private var key = ""
 
     var body: some View {
+        if agent.account.signIn != nil {
+            VStack(spacing: 16) {
+                Text("Sign in to \(model.shown(agent.account.endpoint.displayHost))").font(.headline)
+                SignInFields(agent: agent) { dismiss() }
+            }
+            .padding(24)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        } else {
+            keyForm
+        }
+    }
+
+    private var keyForm: some View {
         Form {
             Section {
                 SecureField("API Key", text: $key)

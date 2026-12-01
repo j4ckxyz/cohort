@@ -4,7 +4,8 @@ import SwiftUI
 /// Create a Hermes profile ("bot") without leaving Cohort: the primary agent runs
 /// `hermes profile create --clone` in a visible chat, then Cohort connects to the new bot.
 /// The sheet closes as soon as the agent has been asked; the bot shows in the sidebar as
-/// "Setting up…" and appears for real once it's online.
+/// "Setting up…" and appears for real once it's online. A gateway makes the bot itself, which takes
+/// a few seconds.
 public struct NewBotSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -47,7 +48,9 @@ public struct NewBotSheet: View {
                         }
                     }
                 } footer: {
-                    Text("\(host?.displayName ?? "Your agent") sets it up on your Hermes server with `hermes profile create --clone`. The new bot starts with the same settings, skills and personality, but not Discord or other chat connections. It takes a minute or two: carry on with anything else, and the bot appears in the sidebar when it’s ready.")
+                    Text(host?.account.signIn != nil
+                         ? "Made on your Hermes server as a copy of \(host?.displayName ?? "your agent"): the same settings, skills and personality, but not its Discord or other chat connections."
+                         : "\(host?.displayName ?? "Your agent") sets it up on your Hermes server with `hermes profile create --clone`. The new bot starts with the same settings, skills and personality, but not Discord or other chat connections. It takes a minute or two: carry on with anything else, and the bot appears in the sidebar when it’s ready.")
                         .foregroundStyle(.secondary)
                 }
 

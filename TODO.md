@@ -1,9 +1,9 @@
 # Cohort TODO
 
-Handover from a bug audit and competitor research on 2026-11-29. Sections 0-2 and section 4 priorities 1-3 were implemented by 2026-12-01 on branch `todo-implementation` (uncommitted); section 3 has a prototype and a verdict.
+Handover from a bug audit and competitor research on 2026-11-29. Sections 0-2 and section 4 priorities 1-3 were implemented by 2026-12-01. Section 3 went from prototype to the main connection the same day: the app signs in to the gateway, with API keys as the fallback.
 
 - **Cohort:** commit `41c6318` (line numbers below refer to it). Read `README.md`, `docs/HOW-IT-WORKS.md` and `docs/DEVELOPING.md` first.
-- **Hermes:** source read at `8b1f3640b4f786006e4e314a72a56774e3324367` (main); release v0.23.5. No live Hermes server was contacted.
+- **Hermes:** source read at `8b1f3640b4f786006e4e314a72a56774e3324367` (main); release v0.23.5. The audit contacted no live Hermes server; the gateway work was tested against one (section 3).
 - **Labels:** `[R]` reproduced against a mock server, `[C]` found by reading Cohort's code, `[H]` read in Hermes source or docs, `[?]` unverified. Re-check `[C]` and `[?]` items before fixing them.
 
 ## Ground rules
@@ -25,22 +25,20 @@ L=/Library/Developer/CommandLineTools/Library/Developer/usr/lib
 swift test -Xswiftc -F$F -Xlinker -F$F -Xlinker -rpath -Xlinker $F -Xlinker -rpath -Xlinker $L
 ```
 
-Add `--disable-keychain` if it hangs. 92 tests in 15 suites pass (36 at the audit).
+Add `--disable-keychain` if it hangs. 121 tests in 18 suites pass (36 at the audit).
 
 ## Decisions for the owner
 
-- [ ] **Connection:** recommended plan is gateway (URL, username, password) as the main connection and API key as a simpler fallback. The owner approved the prototype on 2026-12-01; the rewrite isn't approved yet.
+- [x] **Connection:** gateway (URL, username, password) as the main connection, API key as the fallback. Approved and built on 2026-12-01.
 - [x] **Server details for the prototype:** v0.23.5 (`a428f5344f77`), reached by Tailscale at a standalone dashboard, password sign-in.
-- [ ] **Live check:** permission to send one harmless message into a Discord chat of the owner's choice: given 2026-12-01, chat not chosen yet, nothing sent. The expected `409 permission_denied` with an API key is confirmed in the lab.
-- [ ] **Release:** the GitHub repo is private with no releases, so the README install command and Sparkle feed have nothing public to fetch. Make the repo public, or use a public release feed.
+- [x] **Live check:** the owner allowed new "Cohort test" chats only, with other chats read and not written to. The expected `409 permission_denied` with an API key is confirmed in the lab.
+- [x] **Release:** the repo is public. Releases are built by GitHub Actions from v0.2.0.
 
 ## 0. Foundation
 
 - [x] Add a `CohortUI` test target, using `@testable import CohortUI`, `InMemorySecretStore` and `AccountStore(directory: nil)`.
 - [x] Extend `Scripts/mock_hermes_server.py` with: 409 on sending to a chat whose `source` isn't `api_server` or `bot_room`; rejected runs; lost runs (404); stream drop mid-reply; slow messages, run submit and chat; 100+ row turns.
 - [x] Reuse the repro harness if it still exists: it was gone, so the tests were written from the descriptions below.
-  - `/private/tmp/claude-501/-Users-jack-code-cohort/4a35e906-a9fa-41db-8d11-c2525be4dad3/scratchpad/repro/Sources/Repro/main.swift` (second round only: bugs 3, 9, 10, 12)
-  - `/private/tmp/claude-501/-Users-jack-code-cohort/4a35e906-a9fa-41db-8d11-c2525be4dad3/scratchpad/mock/mock2.py`
 
 ## 1. Bugs
 
@@ -97,9 +95,9 @@ Current Hermes refuses API-key messages into chats that started on Discord, Tele
 - [x] Correct the README and docs where they imply you can reply in every chat.
 - [x] Don't offer **Branch** as a workaround: `POST /api/sessions/{id}/fork` ends the source session as "branched".
 
-## 3. Gateway prototype (needs the decisions above)
+## 3. Gateway
 
-Goal: prove Cohort can use the gateway WebSocket (`/api/ws`, protocol `hermes-gateway-v1`) before any large rewrite. Keep it out of the shipping app.
+The main connection since v0.2.0 (`/api/ws`, protocol `hermes-gateway-v1`).
 
 Read in NousResearch/hermes-agent: `website/docs/developer-guide/programmatic-integration.md`, `website/docs/developer-guide/gateway-internals.md`, `website/docs/user-guide/features/web-dashboard.md` (authentication), `apps/shared/src/gateway-contract.openrpc.json`, `apps/desktop/src/api/canonical-protocol.ts`.
 
@@ -107,20 +105,21 @@ Read in NousResearch/hermes-agent: `website/docs/developer-guide/programmatic-in
 - [ ] Test it through Tailscale Serve. Done against the owner's standalone dashboard (sign-in, ticket, socket and profile list work; chat list timed out, see below) and against a lab Webapp behind a plain proxy. Webapp behind Tailscale Serve is not tested.
 - [x] Read `runtime.describe` for capabilities; don't hardcode methods. Send `client.capabilities` with `{"server_requests": true}` after `gateway.ready`, or approvals and questions fail.
 - [x] List chats, attach to a Discord chat, send with `prompt.submit`, receive pushed events, answer an approval and a question, reconnect and replay. Lab only, with a seeded Discord chat; delivery to real Discord is not tested. On the Webapp, approvals and questions are events, not server requests.
-- [x] Record what works per Hermes version, then go or no-go: `Prototypes/GatewayProbe/README.md`.
+- [x] Record what works per Hermes version, then go or no-go. The prototype is gone; `Scripts/mock_hermes_gateway.py`, `cohort-probe --gateway` and `GatewayTests` replaced it.
 
-**Verdict: go for the gateway Webapp on v0.23.5, pending the two untested points above. Not for the standalone dashboard alone:** it accepts the same sign-in but speaks an older dialect and runs turns itself instead of in the gateway, so either the server moves to the Webapp (`webapp.enabled`, or `hermes gateway migrate --backends`) or Cohort needs both dialects. Other versions are untested.
+**Verdict: go, with both dialects.** Checked on v0.23.5 only.
 
-**Open problem:** on 2026-12-01 the owner's dashboard stopped answering during the read-only probe, starting with `session.list` (limit 200). It answered again (in 4 s) when next checked, about six minutes later, after the probe had stopped. Whether the probe caused it is unknown; a 1.2 GB lab database answered the same call in under 0.5 s. Find out before shipping, and page in small steps.
+- Lab, webapp and standalone: everything, including approvals, routines, other bots and restarts mid-turn.
+- Live standalone server over Tailscale Serve: sign-in, chat lists, send, follow-up, stop, steer, pictures, reconnect, relaunch, change notices, model, a question answered. It didn't ask for approval of the harmless test command, so approvals are proven in the lab only.
+- [ ] Not tested: delivery of a reply to the real Discord channel, the webapp behind Tailscale Serve, the sandboxed app end to end, other Hermes versions.
+
+The dashboard that stopped answering during the first read-only probe hasn't done so since. Cause unknown; Cohort pages in small steps.
 
 Notes: password sign-in needs no browser, local listener or `network.server` entitlement (only the native browser sign-in does). Keep the gateway on the tailnet: its credential can also read `.env` and change config. The protocol changes quickly and has already broken third-party WebSocket clients once.
 
-- **Go:** add a transport protocol behind `AppModel`/`ConversationState`, with API-key and gateway implementations; prefer the gateway when configured. Store its token like API keys.
-- **No-go:** stay API-key only and present other platforms' chats as read-only history.
-
 ## 4. Features, after 1-3
 
-Done for API-key mode: priorities 1-3, with Markdown limited to code and tables (no LaTeX or Mermaid). Priorities 4-5 not started.
+Done on both connections: priorities 1-3, with Markdown limited to code and tables (no LaTeX or Mermaid). Priorities 4-5 not started.
 
 Design once behind the transport interface. Effort is a rough S/M/L.
 
@@ -153,6 +152,6 @@ API details worth knowing `[H]`:
 ## Done when
 
 - [x] Sections 0-2 are complete, every `[R]` bug has a regression test, and all tests pass.
-- [ ] The owner has tried it against a real server, including a chat with 50+ tool calls and a dropped connection.
+- [ ] The owner has tried the app against a real server, including a chat with 50+ tool calls and a dropped connection.
 - [x] Section 3 has a recorded go or no-go.
 - [x] README and docs match actual behaviour.

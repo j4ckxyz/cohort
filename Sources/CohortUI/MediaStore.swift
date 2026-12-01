@@ -7,9 +7,9 @@ import Observation
 ///
 /// - Web images are fetched once and cached on disk.
 /// - `data:` images are decoded in place.
-/// - Agent attachments (`MEDIA:/path` on the Hermes host) can't be downloaded later: the API server
-///   has no file endpoint. Hermes inlines image attachments only in a *live* reply, so Cohort keeps
-///   those bytes, keyed by host and path, and shows them whenever that path appears again.
+/// - Agent attachments (`MEDIA:/path` on the Hermes host) come from the gateway when they're needed.
+///   The API server has no file endpoint: it inlines image attachments only in a *live* reply, so
+///   Cohort keeps those bytes, keyed by host and path, and shows them whenever that path appears again.
 @MainActor
 @Observable
 public final class MediaStore {
@@ -20,6 +20,7 @@ public final class MediaStore {
     private(set) var youTubeTitles: [String: (title: String, author: String?)] = [:]
 
     @ObservationIgnored private var requestedTitles: Set<String> = []
+    @ObservationIgnored private var requestedFiles: Set<String> = []
     @ObservationIgnored private let imageDir: URL?
     @ObservationIgnored private let capturedDir: URL?
     @ObservationIgnored private let session: URLSession = {
@@ -95,6 +96,16 @@ public final class MediaStore {
             captured[key] = file
             saveCapturedIndex()
         } catch {}
+    }
+
+    /// Get a picture from the server it's on, once per launch.
+    func fetch(path: String, host: String, from client: any HermesTransport) async {
+        let key = Self.key(host + "\u{0}" + path)
+        guard captured[key] == nil, !requestedFiles.contains(key) else { return }
+        requestedFiles.insert(key)
+        guard let url = await client.picture(atPath: path) else { return }
+        let (data, mime) = MessageContent.decodeDataURL(url)
+        if let data { capture(data, mime: mime, path: path, host: host) }
     }
 
     private var indexURL: URL? { capturedDir?.appending(path: "index.json") }

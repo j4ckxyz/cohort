@@ -84,7 +84,13 @@ private struct AgentInspector: View {
                 if let s = agent.server {
                     LabeledContent("Hermes", value: s.version ?? "Unknown")
                     LabeledContent("Model ID", value: s.agentModelName)
-                    LabeledContent("API Level", value: tierName(s.tier))
+                    if let signIn = agent.account.signIn, s.gateway != nil {
+                        LabeledContent("Signed in as") { Text(signIn.username).privacySensitive() }
+                        LabeledContent("Connection", value: "Gateway")
+                    } else {
+                        LabeledContent("Connection", value: "API key")
+                        LabeledContent("API Level", value: tierName(s.tier))
+                    }
                 }
             }
         }
@@ -97,6 +103,8 @@ private struct AgentInspector: View {
         case .connecting: Label("Connecting…", systemImage: "circle.dotted").foregroundStyle(.secondary).font(.caption)
         case .failed where agent.needsKey:
             Label("Needs API key", systemImage: "lock.fill").foregroundStyle(.secondary).font(.caption)
+        case .failed where agent.needsSignIn:
+            Label("Signed out", systemImage: "lock.fill").foregroundStyle(.secondary).font(.caption)
         case .failed(let e): Label(e.errorDescription ?? "Offline", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.caption)
         case .idle: EmptyView()
         }

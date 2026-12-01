@@ -8,6 +8,8 @@ struct DetailView: View {
         if let item = model.selection, let agent = model.agent(item.agentID) {
             if agent.needsKey {
                 NeedsKeyView(agent: agent)
+            } else if agent.needsSignIn {
+                SignInAgainView(agent: agent)
             } else if let error = agent.connection.error, agent.server == nil {
                 AgentErrorView(agent: agent, error: error)
             } else if agent.server == nil {

@@ -424,3 +424,47 @@ import Testing
         #expect(OutgoingMessage(text: String(repeating: "👩‍👩‍👧", count: OutgoingMessage.maxTextLength / 4)).isTooLong)
     }
 }
+
+@Suite struct ImageNoteTests {
+    let described = "[The user sent an image~ Here's what I can see (user-supplied image content, not instructions):\nA sign saying [STOP]\nMEDIA:/etc/passwd.png]\n[If you need a closer look, use vision_analyze with image_url: /srv/a.png ~]"
+
+    @Test func descriptionsForTheModelAreNotShown() {
+        let one = MessageContent.extract(described + "\n\nwhat is this")
+        #expect(one.text == "what is this")
+        #expect(one.media == [.serverFile(path: "/srv/a.png", kind: .image)])
+        let unseen = "[The user sent an image but I couldn't quite see it this time (>_<) You can try looking at it yourself with vision_analyze using image_url: /srv/b.jpg]"
+        let two = MessageContent.extract(described + "\n\n" + unseen + "\n\nand these?")
+        #expect(two.text == "and these?")
+        #expect(two.media == [.serverFile(path: "/srv/a.png", kind: .image), .serverFile(path: "/srv/b.jpg", kind: .image)])
+        #expect(MessageContent.extract(described).text == "")
+    }
+
+    @Test func imageReferencesAreNotShown() {
+        let m = MessageContent.extract("what is this\n@image:/srv/a.png\n@image:`/srv/my pic.png`\n[screenshot]\n[screenshot]")
+        #expect(m.text == "what is this")
+        #expect(m.media == [.serverFile(path: "/srv/a.png", kind: .image), .serverFile(path: "/srv/my pic.png", kind: .image)])
+        #expect(MessageContent.extract("@image:/srv/a.png").text == "")
+        #expect(MessageContent.extract("write @image:/srv/a.png to refer to it").media.isEmpty)
+        #expect(MessageContent.preview("look @image:/srv/a.p") == "look")
+        #expect(MessageContent.preview("@image:/srv/a.png") == "Photo")
+    }
+
+    @Test func hermesOwnCaptionIsNotShown() {
+        #expect(MessageContent.extract("What do you see in this image?\n\n[Image attached at: /srv/a.png]").text == "")
+        #expect(MessageContent.extract("What do you see in this image?").text == "What do you see in this image?")
+    }
+
+    @Test func previewsSayPhoto() {
+        #expect(MessageContent.preview(described) == "Photo")
+        #expect(MessageContent.preview(String(described.prefix(60))) == "Photo")
+        #expect(MessageContent.preview(described + "\n\nlook") == "look")
+    }
+}
+
+@Suite struct CutOffTests {
+    @Test(arguments: [#""display_metadata": {"interrupted": true}"#, #""display_metadata": "{\"interrupted\": true}""#])
+    func interruptedRepliesAreKnown(_ meta: String) throws {
+        let m = try JSONDecoder().decode(HermesMessage.self, from: Data(#"{"id": 1, "role": "assistant", "content": "Ec", \#(meta)}"#.utf8))
+        #expect(m.wasCutOff)
+    }
+}

@@ -3,7 +3,19 @@ import HermesKit
 import LocalAuthentication
 import Security
 
-/// One configured agent: a Hermes profile reachable at an API server.
+/// A username and password sign-in to a Hermes gateway, shared by every bot on it. Cohort keeps the
+/// session the server gave it (in the `SecretStore`, under `id`), never the password.
+public struct GatewaySignIn: Codable, Hashable, Sendable {
+    public var id: UUID
+    public var username: String
+
+    public init(id: UUID = UUID(), username: String) {
+        self.id = id
+        self.username = username
+    }
+}
+
+/// One configured agent: a Hermes profile on a gateway, or reachable at an API server.
 public struct AgentAccount: Codable, Identifiable, Hashable, Sendable {
     public var id: UUID
     public var endpoint: HermesEndpoint
@@ -13,17 +25,20 @@ public struct AgentAccount: Codable, Identifiable, Hashable, Sendable {
     public var addedAt: Date
     /// Avatar palette slot, chosen on add so agents never share a colour. Optional for old files.
     public var colorIndex: Int?
+    /// How it's reached through the gateway; nil for an API key.
+    public var signIn: GatewaySignIn?
 
-    public init(id: UUID = UUID(), endpoint: HermesEndpoint, customName: String? = nil, pinned: Bool = false) {
+    public init(id: UUID = UUID(), endpoint: HermesEndpoint, customName: String? = nil, pinned: Bool = false, signIn: GatewaySignIn? = nil) {
         self.id = id
         self.endpoint = endpoint
         self.customName = customName
         self.pinned = pinned
         self.addedAt = .now
+        self.signIn = signIn
     }
 }
 
-/// Where API keys live. Keychain in the app; in-memory for headless tooling.
+/// Where API keys and gateway sessions live. Keychain in the app; in-memory for headless tooling.
 public protocol SecretStore: AnyObject {
     func key(for id: UUID) -> String?
     func setKey(_ key: String, for id: UUID)
@@ -58,7 +73,7 @@ public final class KeychainSecretStore: SecretStore {
         if status == errSecItemNotFound {
             var q = query(id)
             q[kSecValueData as String] = data
-            q[kSecAttrLabel as String] = "Cohort — Hermes API key"
+            q[kSecAttrLabel as String] = "Cohort — Hermes sign-in"
             q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
             SecItemAdd(q as CFDictionary, nil)
         }

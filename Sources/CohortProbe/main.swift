@@ -5,8 +5,9 @@ import HermesKit
 //
 //   swift run cohort-probe [--env .env] [--url URL] [--profile NAME] [--sessions] [--jobs]
 //                          [--messages SESSION_ID] [--chat "text"] [--raw-sessions]
+//   swift run cohort-probe --gateway URL --username-file F --password-file F [--write] [--lab]
 //
-// Reads HERMES_API_ENDPOINT / HERMES_API_KEY (and HERMES_KEY_<PROFILE>) from the env file.
+// The first form reads HERMES_API_ENDPOINT / HERMES_API_KEY (and HERMES_KEY_<PROFILE>) from the env file.
 
 func loadEnv(_ path: String) -> [String: String] {
     guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [:] }
@@ -26,6 +27,19 @@ func flag(_ name: String) -> Bool { if let i = args.firstIndex(of: name) { args.
 func option(_ name: String) -> String? {
     guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
     let v = args[i + 1]; args.removeSubrange(i...i + 1); return v
+}
+
+// Signing in to a gateway reads no env file.
+if let gateway = option("--gateway") {
+    func read(_ path: String?) -> String? {
+        path.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    guard let username = read(option("--username-file")), let password = read(option("--password-file")),
+          let url = try? HermesEndpoint.parse(gateway).baseURL else { print("needs --username-file and --password-file"); exit(2) }
+    setvbuf(stdout, nil, _IOLBF, 0)
+    let ok = await GatewayCheck(url: url, username: username, password: password, write: flag("--write"), lab: flag("--lab"),
+                                profile: option("--profile"), verbose: flag("--verbose")).run()
+    exit(ok ? 0 : 1)
 }
 
 let env = loadEnv(option("--env") ?? ".env").merging(ProcessInfo.processInfo.environment) { file, _ in file }

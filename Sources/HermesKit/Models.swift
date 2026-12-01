@@ -245,6 +245,8 @@ public struct HermesMessage: Decodable, Sendable, Hashable, Identifiable {
     public var display_kind: String?
     /// `display_metadata.display_text`: Hermes' own short label for timeline rows.
     public var displayText: String?
+    /// The reply stops where Hermes was interrupted; this is all of it there is.
+    public var wasCutOff = false
     public var reasoning: String?
 
     public var id: String {
@@ -278,7 +280,10 @@ public struct HermesMessage: Decodable, Sendable, Hashable, Identifiable {
         tool_call_id = try? c.decodeIfPresent(String.self, forKey: .tool_call_id)
         timestamp = try? c.decodeIfPresent(FlexibleDate.self, forKey: .timestamp)
         display_kind = try? c.decodeIfPresent(String.self, forKey: .display_kind)
-        if case .object(let meta)? = try? c.decodeIfPresent(JSONValue.self, forKey: .display_metadata) {
+        var metadata = (try? c.decodeIfPresent(JSONValue.self, forKey: .display_metadata)) ?? nil
+        if case .string(let s)? = metadata { metadata = try? JSONDecoder().decode(JSONValue.self, from: Data(s.utf8)) }
+        if case .object(let meta)? = metadata {
+            wasCutOff = meta["interrupted"] == .bool(true)
             displayText = meta["display_text"]?.stringValue
         }
         reasoning = try? c.decodeIfPresent(String.self, forKey: .reasoning)

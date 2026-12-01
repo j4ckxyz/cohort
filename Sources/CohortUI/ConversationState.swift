@@ -155,6 +155,7 @@ public final class ConversationState {
 
     public var isBusy: Bool { phase == .sending }
     /// Hermes won't take messages here from an API key: the chat started on another platform.
+    /// (A gateway sign-in can write anywhere.)
     public var isReadOnly: Bool {
         guard sessionID != nil else { return false }
         return refusedByServer || agent.server?.accepts(messagesTo: session) == false
@@ -859,11 +860,12 @@ public final class ConversationState {
                 }
                 self.rebuild()
             }
-            // /v1/runs takes a plain string; pictures need the session chat route, which accepts image parts.
-            if server.supportsRuns, !message.hasImages, self.app?.appearance.backgroundReplies ?? true {
+            // The API server's runs take only text; pictures need its session chat route, which accepts image parts.
+            // A gateway turn always runs on the server, so there's nothing to choose.
+            if server.supportsRuns, server.runsTakePictures || !message.hasImages && (self.app?.appearance.backgroundReplies ?? true) {
                 let i = self.turnIndex(turnID)
                 let key = i.map { self.turns[$0].key } ?? "cohort-\(UUID().uuidString)"
-                let run = try await self.submit(message.text, sessionID: sessionID, key: key, model: i.flatMap { self.turns[$0].model })
+                let run = try await self.submit(message, sessionID: sessionID, key: key, model: i.flatMap { self.turns[$0].model })
                 self.markAccepted(turnID)
                 self.runID = run
                 self.app?.runStarted(PendingRun(agentID: self.agent.id, sessionID: sessionID, runID: run,
@@ -889,13 +891,13 @@ public final class ConversationState {
     }
 
     /// Submit a run; a dropped connection retries with the same idempotency key, so it can't start twice.
-    private func submit(_ text: String, sessionID: String, key: String, model: ModelChoice?) async throws -> String {
+    private func submit(_ message: OutgoingMessage, sessionID: String, key: String, model: ModelChoice?) async throws -> String {
         submitting = true
         defer { submitting = false }
         var attempt = 0
         while true {
             do {
-                let status = try await agent.client.submitRun(sessionID: sessionID, message: text, idempotencyKey: key, model: model)
+                let status = try await agent.client.submitRun(sessionID: sessionID, message: message, idempotencyKey: key, model: model)
                 guard let id = status.run_id else { throw HermesError.decoding("The server didn’t return a run id.") }
                 return id
             } catch let e as HermesError where e.isTransient && attempt < 3 {
@@ -1015,7 +1017,7 @@ public final class ConversationState {
         activity = nil
         prompts = []
         // Keep a run we only lost touch with, so the next connection or launch can ask about it again.
-        let keepRun: Bool = switch failure { case .runUnknown, .unauthorized: true; default: false }
+        let keepRun: Bool = switch failure { case .runUnknown, .unauthorized, .signInExpired: true; default: false }
         if let runID, !keepRun { app?.runEnded(runID) }
         if let runID, keepRun { app?.runParked(runID) }
         runID = nil

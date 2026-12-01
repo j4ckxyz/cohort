@@ -294,6 +294,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"status": "ok", "platform": "hermes-agent", "version": "0.19.0" if ARGS.legacy else "0.23.3"})
         auth = self.headers.get("Authorization", "")
         if KEYS[profile] is None or auth != "Bearer " + KEYS[profile]:
+            if self.command in ("POST", "PATCH"): self.rfile.read(int(self.headers.get("Content-Length") or 0))
             return self.send_json({"error": {"message": "Invalid gateway API key (API_SERVER_KEY)", "type": "gateway_auth_error",
                                              "param": None, "code": "gateway_auth_failed"}}, 401)
         body = {}

@@ -35,6 +35,9 @@
 
 ## Install
 
+> [!IMPORTANT]
+> **Cohort needs macOS 26 (Tahoe) or later**, on Apple silicon or Intel. Check yours in *Apple menu ▸ About This Mac*.
+
 **Recommended:** paste this into Terminal.
 
 ```sh
@@ -52,17 +55,15 @@ downloaded copy macOS says it can't check it. Go to *System Settings ▸ Privacy
 **Updates are automatic.** Cohort checks GitHub once a day and installs new versions when you quit it.
 Change that, or check now, in *Settings ▸ General ▸ Software Update* (or *Cohort ▸ Check for Updates…*).
 
-**You'll need** macOS 26 Tahoe or later (Apple silicon or Intel) and a Hermes agent with its
-[API server](#connect-to-hermes) turned on.
+You'll also need a Hermes agent you can [sign in to](#connect-to-hermes). Cohort is tested with Hermes 0.23.5.
 
 ## Features
 
 - **Every bot in one place.** Each Hermes profile shows up as an agent with its own mascot and colour.
   Cohort finds your other profiles on its own, and pinned agents stay at the top.
-- **Your real conversations.** Chats from Discord, Telegram, the CLI and the API, listed by agent.
-  Cron runs and sub-agent sessions are hidden, so only actual conversations show. Rename and pin them too.
-  Current Hermes only takes API-key messages in chats the API started, so you can read the others but not
-  reply ([why](docs/HOW-IT-WORKS.md#chats-you-can-only-read)).
+- **Your real conversations.** Chats from Discord, Telegram, the CLI and the API, listed by agent, to read
+  and to reply in. Cron runs and sub-agent sessions are hidden, so only actual conversations show. Rename,
+  pin and archive them too.
 - **Replies that keep going.** Switch chats, lose Wi-Fi or quit, and your agent finishes on the server.
   A reply started somewhere else (say Discord) shows as *Working…* too.
 - **Send files and pictures.** Use the paperclip, drag them in, or paste a screenshot with ⌘V.
@@ -78,8 +79,7 @@ Change that, or check now, in *Settings ▸ General ▸ Software Update* (or *Co
 - **Pictures, video and links inline.** Images, `.mp4`s and YouTube (privacy-enhanced player) load from the
   web when you click them. Settings can load them automatically and add website icons next to links.
 - **Skills, tokens and cost.** The inspector lists what each agent can do and what a chat has used.
-- **Make new bots.** *New Bot* (⇧⌘N) asks your main agent to create and configure a new profile, and
-  it appears in the sidebar when it's ready.
+- **Make new bots.** *New Bot* (⇧⌘N) creates a new profile on your server and adds it to the sidebar.
 - **Made for macOS 26.** Liquid Glass, Messages-style bubbles, chat wallpapers in light and dark, and
   **Hide Personal Info** (⇧⌘H) for screenshots.
 
@@ -104,28 +104,45 @@ Change that, or check now, in *Settings ▸ General ▸ Software Update* (or *Co
 
 ## Connect to Hermes
 
-Cohort talks to the **Hermes API server**, which is off by default and separate from the web dashboard.
+Enter three things: **your server's address, your username and your password**. They're the ones you use
+to open Hermes in a browser. All your bots come with that one sign-in.
 
-1. **Let your agent set it up.** In Cohort, choose *Help ▸ Copy Setup Prompt for Your Agent* and send it
-   to your agent wherever you already talk to it. It turns on the API server, makes it reachable from
-   your Mac without exposing it to the internet (Tailscale Serve if you have it), and tells you what to
-   enter.
-2. **Sign in.** Enter the server address (port `8642` by default) and the key. Leave *Profile* empty for
-   your main agent. Cohort finds your other bots and asks for a key for any that need one.
+**Not set up yet?** In Cohort, choose *Help ▸ Copy Setup Prompt for Your Agent* and send it to your agent
+wherever you already talk to it. It sets the password, makes the server reachable from your Mac without
+exposing it to the internet (Tailscale Serve if you have it), and tells you what to enter.
 
 <details>
 <summary>Doing it by hand</summary>
 
-In `~/.hermes/.env` on the machine running Hermes:
+On the machine running Hermes, choose a username and password, then start the dashboard (or
+`hermes serve`) on an address other than `127.0.0.1`: Hermes only asks for a sign-in there.
+
+```sh
+hermes dashboard password --username you
+hermes dashboard --no-open --host "$(tailscale ip -4)"     # port 9119
+```
+
+To reach it privately over HTTPS, `tailscale serve --bg --https=443 http://<that address>:9119` works well.
+Check it from your Mac: `https://<your-machine>/api/status` should say `"auth_required": true`. The gateway's
+own web listener (`hermes gateway migrate --backends`) works the same way. Keep either off the public
+internet: whoever signs in can change your server's settings.
+</details>
+
+<details>
+<summary>Using an API key instead</summary>
+
+If your server has no password sign-in, or runs an older Hermes, choose **API Key** and enter the address of
+the API server (port `8642`) and its key. Turn the API server on in `~/.hermes/.env` and restart the gateway:
 
 ```sh
 API_SERVER_ENABLED=true
-API_SERVER_KEY=$(openssl rand -hex 32)   # paste the generated value; at least 16 characters
+API_SERVER_KEY=...   # make one with: openssl rand -hex 32
 ```
 
-Restart the gateway, then check it with `curl -s http://127.0.0.1:8642/health`. To reach it from your
-Mac privately, `tailscale serve --bg --https=8642 http://127.0.0.1:8642` works well. Each extra profile
-only accepts the `API_SERVER_KEY` in its own `~/.hermes/profiles/<name>/.env`.
+Each extra profile only accepts the `API_SERVER_KEY` in its own `~/.hermes/profiles/<name>/.env`. A key can do
+less: chats from Discord and other apps are
+[read-only](docs/HOW-IT-WORKS.md#chats-you-can-only-read) and stored pictures don't load.
+To move a key connection to a sign-in, add the server again with your username and password.
 </details>
 
 ## How it works
@@ -136,26 +153,25 @@ flowchart LR
         Cohort["Cohort"]
     end
     subgraph Server["Your server"]
-        API["Hermes API server<br/>:8642"]
+        GW["Hermes gateway or dashboard"]
         P1["default"]
         P2["profile: helix"]
         P3["profile: …"]
-        API --- P1 & P2 & P3
+        GW --- P1 & P2 & P3
     end
     GH["GitHub Releases"]
-    Cohort -- "HTTPS + API key<br/>sessions, runs, SSE, jobs" --> API
+    Cohort -- "HTTPS + WebSocket<br/>signed in" --> GW
     Cohort -. "daily update check<br/>(signed appcast)" .-> GH
 ```
 
-- **One connection, many bots.** Every profile is served by the same API server under `/p/<name>/…`.
-  Cohort reads the profile list from the dashboard's public status, checks each one and reuses your key
-  where it works.
-- **Server-side runs.** On Hermes 0.23+, each message starts a run on the server. Cohort follows its event
-  stream, reconnects from the last event if it drops, and picks unfinished runs back up on the next launch.
-- **Works with older Hermes too.** Cohort checks what the server supports and falls back to plain
-  streaming chat, or chat-only without history on old builds, and says why if it can't connect.
-- **Polling, not push.** The API has no push for key-based clients, so Cohort checks for new messages
-  every few seconds while it's in front (less often in the background) and marks changed chats unread.
+- **One sign-in, many bots.** Cohort signs in once, opens one WebSocket and reads every profile's chats,
+  routines and models through it.
+- **Replies run on the server.** Cohort follows along, reconnects where it left off if the connection drops,
+  and picks unfinished replies back up on the next launch.
+- **Changes arrive by themselves.** The server says when a chat changed, and Cohort checks now and then in
+  case a notice was missed. (With an API key it checks every few seconds instead.)
+- **Works with older Hermes too.** With an API key Cohort checks what the server supports and falls back to
+  plain streaming chat, or chat-only without history, and says why if it can't connect.
 
 The details (profile discovery, how media and attachments travel, which sessions are hidden) are in
 [How Cohort works](docs/HOW-IT-WORKS.md).
@@ -166,8 +182,9 @@ The details (profile discovery, how media and attachments travel, which sessions
 - Other connections: web media you click, the daily update check to GitHub and, if you turn them on,
   website icons and automatic web media. Those two are off by default because a message your agent was
   tricked into writing could use a web address to leak information.
-- API keys stay on your Mac: in the login keychain for Developer ID builds, otherwise in a file only
-  Cohort can read inside its sandbox container (excluded from backups).
+- Your password is used to sign in and never saved. Cohort keeps the renewable sign-in the server gives it
+  (or your API key) on your Mac: in the login keychain for Developer ID builds, otherwise in a file inside
+  its sandbox container, readable only by your account and excluded from backups.
 - Updates are only installed if they're signed with this project's key.
 
 ## FAQ
@@ -184,21 +201,21 @@ Anyway*, or install with the Terminal command instead.
 <summary><b>Can I send any file?</b></summary>
 
 Pictures, and documents Cohort can turn into text: PDFs with text, Word and RTF documents, Markdown,
-plain text, code, CSV and JSON. Hermes' API has no file upload, so audio, video and archives can't be sent
-yet. Long documents are cut to what Hermes accepts in one message (64 KB of text).
+plain text, code, CSV and JSON. Audio, video and archives can't be sent yet. Long documents are cut to what Hermes accepts in one message (64 KB of text).
 </details>
 
 <details>
 <summary><b>Do I need to keep Cohort open while my agent works?</b></summary>
 
-No, on Hermes 0.23 or later. Replies run on the server and Cohort catches up when you come back.
-Messages with pictures are the exception: those use the live stream, so quitting stops that reply.
+No. Replies run on the server and Cohort catches up when you come back. If the server itself restarts
+mid-reply, the reply is marked as cut off. With an API key this needs Hermes 0.23 or later, and messages with
+pictures are the exception: those use the live stream, so quitting stops that reply.
 </details>
 
 <details>
 <summary><b>Where's my data, and how do I uninstall?</b></summary>
 
-Settings, keys and cached media are in `~/Library/Containers/app.cohort.mac`. Your conversations live
+Settings, sign-ins and cached media are in `~/Library/Containers/app.cohort.mac`. Your conversations live
 on your Hermes server. To uninstall, quit Cohort and run
 `rm -rf /Applications/Cohort.app ~/Library/Containers/app.cohort.mac`.
 </details>

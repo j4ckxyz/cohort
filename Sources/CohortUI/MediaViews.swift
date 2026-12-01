@@ -56,6 +56,11 @@ struct MediaView: View {
                 if kind == .video { InlineVideo(url: local) } else { InlineImage(url: local, savedName: (path as NSString).lastPathComponent) }
             } else {
                 ServerFileChip(path: model.shown(path), kind: kind, host: model.shown(Self.shortHost(agent.account.endpoint.baseURL)))
+                    // A gateway hands over its pictures whenever they're asked for; an API server never does.
+                    .task(id: path) {
+                        guard kind == .image, agent.server?.gateway != nil else { return }
+                        await model.media.fetch(path: path, host: host, from: agent.client)
+                    }
             }
         case .attachedFile(let name, let kind):
             ServerFileChip(path: model.shown(name), kind: kind, host: "", sentFromCohort: true)
@@ -431,7 +436,7 @@ struct ServerFileChip: View {
         .background(.fill.secondary, in: .rect(cornerRadius: 14, style: .continuous))
         .help(sentFromCohort
               ? "\(path)\n\nCohort sent this document’s text with the message."
-              : "\(path)\n\nThis file is on your Hermes server. Hermes’ API can’t send files afterwards, so Cohort only shows images the agent sends while you’re chatting here.")
+              : "\(path)\n\nThis file is on your Hermes server. Cohort can show pictures from it when you’re signed in with a username and password. With an API key, only pictures sent while you’re chatting here.")
         .contextMenu {
             Button(sentFromCohort ? "Copy Name" : "Copy Path") {
                 NSPasteboard.general.clearContents()

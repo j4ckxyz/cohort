@@ -3,28 +3,18 @@ import HermesKit
 import Testing
 @testable import CohortUI
 
-/// One `Scripts/mock_hermes_server.py`, on a port of its own, for the length of a test.
-final class Mock {
+/// A mock server from `Scripts/`, on a port of its own.
+final class ServerProcess {
     let port: Int
     private let process = Process()
     private let stdin = Pipe()
-    /// What the app under test keeps between launches.
-    let defaults: UserDefaults
-    private let suite = "cohort-tests-\(UUID().uuidString)"
-    let secrets = InMemorySecretStore()
-    /// Conversations only hold their app weakly.
-    private var apps: [AppModel] = []
 
-    static let chat = "20261126_181502_a1b2"      // api_server
-    static let discord = "20261126_074500_dd01"   // discord
-    static let other = "20261126_190000_md01"     // api_server
-
-    init(_ settings: [String: Any] = [:], arguments: [String] = []) async throws {
+    init(_ script: String, _ arguments: [String]) async throws {
         let script = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appending(path: "Scripts/mock_hermes_server.py")
+            .appending(path: "Scripts/" + script)
         let out = Pipe()
         process.executableURL = URL(filePath: "/usr/bin/env")
-        process.arguments = ["python3", "-u", script.path, "--port", "0", "--no-media", "--with-parent"] + arguments
+        process.arguments = ["python3", "-u", script.path] + arguments
         process.standardInput = stdin
         process.standardOutput = out
         process.standardError = FileHandle.nullDevice
@@ -39,13 +29,37 @@ final class Mock {
         handle.readabilityHandler = { if $0.availableData.isEmpty { $0.readabilityHandler = nil } }
         let match = try #require(line.firstMatch(of: /:(\d+)/), "mock server didn't start: \(line)")
         port = try #require(Int(match.1))
-        defaults = try #require(UserDefaults(suiteName: suite))
-        try await set(settings)
     }
 
     func shutDown() {
         try? stdin.fileHandleForWriting.close()
         process.terminate()
+    }
+}
+
+/// One `Scripts/mock_hermes_server.py` for the length of a test.
+final class Mock {
+    private let server: ServerProcess
+    var port: Int { server.port }
+    /// What the app under test keeps between launches.
+    let defaults: UserDefaults
+    private let suite = "cohort-tests-\(UUID().uuidString)"
+    let secrets = InMemorySecretStore()
+    /// Conversations only hold their app weakly.
+    private var apps: [AppModel] = []
+
+    static let chat = "20261126_181502_a1b2"      // api_server
+    static let discord = "20261126_074500_dd01"   // discord
+    static let other = "20261126_190000_md01"     // api_server
+
+    init(_ settings: [String: Any] = [:], arguments: [String] = []) async throws {
+        server = try await ServerProcess("mock_hermes_server.py", ["--port", "0", "--no-media", "--with-parent"] + arguments)
+        defaults = try #require(UserDefaults(suiteName: suite))
+        try await set(settings)
+    }
+
+    func shutDown() {
+        server.shutDown()
         defaults.removePersistentDomain(forName: suite)
     }
 

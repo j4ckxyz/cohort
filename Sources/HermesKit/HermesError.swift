@@ -9,6 +9,16 @@ public enum HermesError: Error, Sendable, Equatable {
     case unreachable(host: String, reason: String)
     /// The URL answered, but it is the Hermes web dashboard (it redirects to /login).
     case dashboardNotAPIServer
+    /// The URL is the Hermes API server, which has no username and password sign-in.
+    case apiServerNotGateway
+    /// This bot is signed in to with a username and password, so a key changes nothing.
+    case apiKeyForGateway
+    /// The username or password is wrong.
+    case signInRejected
+    /// Too many sign-ins in a minute; the server refuses even the right password for a while.
+    case signInLimited
+    /// The gateway's session ended (it lasts 30 days without use, or someone signed it out).
+    case signInExpired
     /// The URL answered with something that is not a Hermes API server at all.
     case notHermes(detail: String)
     /// 401 — key missing/wrong. `profileScoped` is true when hitting /p/<profile>/.
@@ -61,9 +71,19 @@ extension HermesError: LocalizedError {
         case .unreachable(let host, _):
             "Can’t reach \(host)."
         case .dashboardNotAPIServer:
-            "This is the Hermes dashboard, not the API server."
+            "This address takes a username and password, not an API key."
+        case .apiServerNotGateway:
+            "This address takes an API key, not a username and password."
+        case .apiKeyForGateway:
+            "This bot is already here."
+        case .signInRejected:
+            "The username or password was rejected."
+        case .signInLimited:
+            "Too many tries to sign in."
+        case .signInExpired:
+            "You’ve been signed out of this server."
         case .notHermes:
-            "This server isn’t a Hermes API server."
+            "This server isn’t a Hermes server."
         case .unauthorized(let scoped):
             scoped ? "This profile rejected the API key." : "The API key was rejected."
         case .forbidden:
@@ -98,13 +118,23 @@ extension HermesError: LocalizedError {
     public var recoverySuggestion: String? {
         switch self {
         case .invalidURL:
-            "Enter the full address, for example https://my-server.tailnet.ts.net:8642."
+            "Enter the full address, for example https://my-server.tailnet.ts.net."
         case .unreachable(_, let reason):
             "\(reason) Check the address and port, that the Hermes gateway is running, and that this Mac is on the same network or tailnet."
         case .dashboardNotAPIServer:
-            "The API server runs on a separate port (8642 by default). Enable it with API_SERVER_ENABLED=true and expose that port, then use its address here. See Help for a prompt you can give your agent."
+            "It’s the Hermes gateway. Choose Username & Password above, or enter the API server’s address (port 8642 by default) to use a key."
+        case .apiServerNotGateway:
+            "It’s the Hermes API server. Enter the address you open Hermes at in a browser, or choose API Key above."
+        case .apiKeyForGateway:
+            "You’re signed in to it with a username and password."
+        case .signInRejected:
+            "Use the same username and password as for Hermes in a browser. After several wrong tries the server makes you wait a minute."
+        case .signInLimited:
+            "The server is refusing sign-ins for now. Wait a minute, then try again."
+        case .signInExpired:
+            "Sign in again to carry on."
         case .notHermes(let detail):
-            "\(detail) Make sure the address points at the Hermes API server (default port 8642)."
+            "\(detail) Make sure the address is the one you open Hermes at in a browser."
         case .unauthorized(let scoped):
             scoped
                 ? "In multi-profile mode every profile needs its own API_SERVER_KEY (from ~/.hermes/profiles/<name>/.env). The default profile’s key won’t work here."
@@ -116,7 +146,7 @@ extension HermesError: LocalizedError {
         case .incompatibleVersion(_, let reason):
             reason + " Update Hermes on the server with “hermes update”, then try again."
         case .profileNotFound:
-            "Check the profile name, and that gateway.multiplex_profiles is enabled on the server."
+            "It may have been renamed or removed on the server. Connecting with an API key also needs gateway.multiplex_profiles to be on."
         case .rateLimited(let after):
             after.map { "Try again in \($0) seconds." } ?? "Too many runs are in progress. Try again shortly."
         case .server(_, _, let code):

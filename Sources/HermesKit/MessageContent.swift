@@ -69,11 +69,27 @@ public struct MessageContent: Equatable, Sendable {
             return ""
         }
 
+        // Pictures a model without eyes was told about: what Hermes saw in each, before what you wrote.
+        // Taken off whole, so nothing in a description is treated as part of your message.
+        while let g = matches(imageNoteRE, in: text).first {
+            let path = g[1].isEmpty ? g[2] : g[1]
+            add(.serverFile(path: path, kind: MediaKind.from(path: path) == .file ? .image : MediaKind.from(path: path)))
+            text.removeFirst(g[0].count)
+        }
+
         // Uploaded attachments (gateway framing on user messages).
         text = replace(attachedRE, in: text) { g in
             add(.serverFile(path: g[1], kind: MediaKind.from(path: g[1]) == .file ? .image : MediaKind.from(path: g[1])))
             return ""
         }
+        text = replace(imageRefRE, in: text) { g in
+            let path = g[1].trimmingCharacters(in: CharacterSet(charactersIn: "`\"'"))
+            guard path.hasPrefix("/") || path.dropFirst().hasPrefix(":") else { return g[0] }
+            add(.serverFile(path: path, kind: MediaKind.from(path: path) == .file ? .image : MediaKind.from(path: path)))
+            return ""
+        }
+        // What Hermes asks on your behalf when a picture came without words.
+        if !media.isEmpty, text.trimmingCharacters(in: .whitespacesAndNewlines) == "What do you see in this image?" { text = "" }
         text = replace(sentFileRE, in: text) { g in
             let declared = g[1].lowercased()
             let kind: MediaKind = declared.contains("image") || declared.contains("photo") ? .image
@@ -122,9 +138,11 @@ public struct MessageContent: Equatable, Sendable {
     /// there was). Server previews are cut short, so half a `MEDIA:` path is dropped too.
     public static func preview(_ raw: String) -> String {
         let wrapper = MessageWrapper.parse(raw)
+        if wrapper.body.firstMatch(of: /^\[The user (?:sent|attached) an image/) != nil, extract(wrapper.body).media.isEmpty { return "Photo" }
         let content = extract(wrapper.body)
         let text = content.text
             .replacingOccurrences(of: #"MEDIA:\S*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?:^|\s)@image:.*"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\[(?:Image|Photo|Video|File|Audio) attached at:[^\]]*\]?"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
@@ -219,6 +237,10 @@ public struct MessageContent: Equatable, Sendable {
     static let markdownImageRE = try! NSRegularExpression(pattern: #"!\[([^\]\n]*)\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+"[^"\n]*")?\s*\)"#)
     static let attachedRE = try! NSRegularExpression(
         pattern: #"\[(?:Image|Photo|Video|File|Audio) attached at: ([^\]\n]+)\](?:\n\[[^\]\n]{1,40}\])?"#, options: [.caseInsensitive])
+    static let imageNoteRE = try! NSRegularExpression(
+        pattern: #"\A\s*\[The user (?:(?:sent|attached) an image(?! but)[\s\S]*?\]\n\[If you need a closer look, use vision_analyze with image_url: ([^\n]+?)(?: ~)?\]|sent an image but [^\n]*? image_url: ([^\n]+?)\])(?:\s+|\z)"#)
+    static let imageRefRE = try! NSRegularExpression(
+        pattern: #"(?m)^@image:(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)$(?:\n\[screenshot\]$)*"#)
     static let sentFileRE = try! NSRegularExpression(
         pattern: #"\[The user sent an? ([^:\]\n]{1,40}): '([^'\n]+)'\. It is saved at: (\S+?)\.?(?:\s[^\]]*)?\]"#)
     static let urlRE = try! NSRegularExpression(pattern: #"https?://[^\s<>()\[\]"'`]+"#)

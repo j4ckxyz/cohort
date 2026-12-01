@@ -2,7 +2,49 @@
 
 Details behind the features in the [README](../README.md): how Cohort talks to Hermes, finds your bots, keeps replies going and shows media.
 
-## Compatibility
+## Two ways to connect
+
+| | Username & password | API key |
+|---|---|---|
+| Talks to | The gateway's web listener, `hermes dashboard` or `hermes serve` | The API server (`:8642`) |
+| Bots | All of them, with one sign-in | Each profile has its own key |
+| Replying in Discord, Telegram, CLI… chats | Yes | Read-only on current Hermes |
+| Pictures in background replies, stored pictures | Yes | No |
+| New messages | Pushed by the server | Polling |
+| Hermes versions | 0.23.5 (others untested) | Any |
+
+Both are a `HermesTransport`; the app above it doesn't know which it has. Sections that apply to only one say so.
+
+### Signing in
+
+`POST /auth/password-login` with the `basic` provider sets the session cookies a browser would get. Cohort
+keeps those, not the password, where it keeps API keys. It renews them, and when the server no longer takes
+them every bot on that server shows a sign-in form; what you were typing stays. Each WebSocket (`/api/ws`)
+opens with a single-use ticket from `/api/auth/ws-ticket`, passed as a subprotocol, so no secret goes in a URL.
+Removing a server's last bot signs out. About ten wrong passwords in a minute make the server refuse even the
+right one for a while (429).
+
+Signing in to a server whose bots you'd connected with API keys converts them in place, keeping pins and
+drafts, after checking that both addresses list the same chats.
+
+### Two kinds of gateway
+
+Hermes 0.23.5 answers the same sign-in from two places, and `gateway.ready` says which:
+
+- **Webapp**: the gateway's own listener (`session_authority: true`). Turns are durable and have ids; approvals
+  and questions are events, answered with the prompt's id and generation, so a stale answer is refused.
+- **Standalone**: `hermes dashboard` or `hermes serve`. It runs turns itself under a live id that differs from
+  the stored one, and approvals and questions are requests the server makes. Cohort's `GatewayRuns` gives both
+  the same event stream. A turn doesn't survive a restart of the server; the stored reply is then marked as
+  interrupted and Cohort shows it as cut off.
+
+A dropped connection is replayed from the last event seen. If the server no longer has those events, Cohort
+reads the chat again. Methods and fields come from what the server advertises where it advertises them.
+
+An allowlist still applies: Hermes can accept a message to a messaging chat whose user isn't allowed, then end
+with an empty reply.
+
+## Compatibility (API key)
 
 `HermesClient.negotiate()` probes `/health`, `/v1/models` and `/v1/capabilities` and picks a tier:
 
@@ -15,6 +57,8 @@ proxy 502 with nothing behind it, unreachable host, or an incompatible Hermes ve
 
 ## Chats you can only read
 
+With an API key only; a sign-in can write in all of them.
+
 Current Hermes refuses API-key messages into a chat that started anywhere else (Discord, Telegram, the CLI,
 Desktop) with `409 permission_denied`, on `/v1/runs` and session chat alike. Cohort shows those chats with a
 short explanation and **New Chat with …** instead of a message field; what you had typed goes along.
@@ -26,6 +70,9 @@ and a 409 on any server makes the chat read-only. Forking isn't a way round it: 
 ends the original chat.
 
 ## Bots (profiles)
+
+With a sign-in the gateway lists its profiles and Cohort adds each one that isn't parked. **New Bot** creates
+the profile on the server directly. The rest of this section is about API keys.
 
 Each Hermes profile is a separate agent, addressed as `/p/<name>/…` on the same API server. The REST API
 has no profile list and its sessions carry no profile field, so Cohort discovers bots like this:
@@ -57,8 +104,8 @@ going while you switch chats, lose the connection or quit Cohort. Cohort follows
 reconnects from the last event if it drops, and on the next launch picks up runs that were still going.
 A busy agent's mascot glances around and blinks, its sidebar line reads "Working…", and the chat shows
 animated dots. That includes replies started elsewhere (Discord, another app): when a recently active
-chat's newest message is a tool call, a tool result or an unanswered message, the agent is still on it. Hermes doesn't inline attached pictures (`MEDIA:` tags) in run output, so those show as file
-chips. *Settings ▸ General ▸ Keep replies going in the background* switches back to the session stream,
+chat's newest message is a tool call, a tool result or an unanswered message, the agent is still on it. With an API key, Hermes doesn't inline attached pictures
+(`MEDIA:` tags) in run output, so those show as file chips. *Settings ▸ General ▸ Keep replies going in the background* switches back to the session stream,
 which shows them inline but stops the reply if Cohort quits (Hermes interrupts on disconnect).
 
 ### When sending goes wrong
@@ -73,8 +120,8 @@ Chat** acknowledges that (`POST /v1/runs/{id}/resolve-unknown`).
 
 ### Approvals, questions and steering
 
-While a run needs you, the chat shows a card: allow or deny a command, or answer a question. Approvals come
-from the event stream; questions only appear in the run status' `pending_controls`, so Cohort polls it every
+While a run needs you, the chat shows a card: allow or deny a command, or answer a question. Whether Hermes
+asks at all is its own setting. With an API key, approvals come from the event stream; questions only appear in the run status' `pending_controls`, so Cohort polls it every
 3 s during a run. Answers carry the prompt's id and generation where the server gives them, so a stale card
 can't approve something else. Typing during a run adds to it (`/steer`); if Hermes couldn't deliver that, the
 text returns to the message field.
@@ -83,7 +130,8 @@ The model menu sets the model and reasoning effort for a chat (`/api/sessions/{i
 
 ## Live updates
 
-The REST API has no push for API-key clients, so Cohort polls. While the app is frontmost it reads the
+On a sign-in the server announces changed chats and Cohort reads those; a check every 30 s covers a missed
+notice. The REST API has no push for API-key clients, so there Cohort polls. While the app is frontmost it reads the
 newest 40 sessions every 4 s (20 s in the background) and does a full per-platform refresh every 60 s.
 Chats that changed get a blue unread dot, a Dock badge and a notification (*Settings ▸ General* turns those
 two off; with Hide Personal Info on, notifications don't show the message). An open chat pulls in new
@@ -109,7 +157,10 @@ load 200 at a time, with **Load Earlier** for longer chats.
   automatically.
 - **Text.** Code blocks are highlighted and tables laid out, scrolling sideways when they're wide. LaTeX and
   Mermaid show as code.
-- **Agent attachments.** The agent attaches files as `MEDIA:/path` on the Hermes host, and uploads are
+- **Pictures on a gateway.** Attached and generated pictures are read from the server (`/api/fs/read-data-url`,
+  then `/api/media`) when the chat is opened, and kept in `Media/`. Pictures deleted from the server show as a
+  file chip.
+- **Agent attachments (API key).** The agent attaches files as `MEDIA:/path` on the Hermes host, and uploads are
   saved as `[Image attached at: /path]`. The API server has no file endpoint, but in a *live* reply it
   swaps each readable image tag for a `data:` image in `assistant.completed`. Cohort pairs those with the
   streamed tags and keeps the bytes in Application Support (`Media/`), so the picture still shows after
@@ -121,12 +172,12 @@ Attach with the paperclip (⇧⌘A), drag files or pictures onto the chat, or pr
 Finder or a picture on the clipboard (a screenshot, *Copy Image* in a browser). Text on the clipboard still
 pastes as text. Attachments wait in a row above the message field until you send.
 
-The API server has no upload endpoint, so what Cohort can send is limited to what a chat turn carries:
+What Cohort can send is limited to what a chat turn carries:
 
 - **Pictures** go as OpenAI-style `image_url` parts with `data:` URLs, which Hermes validates and passes to
   the model. Cohort scales them to 2048 px on the long edge and re-encodes large ones as JPEG; small PNG,
   JPEG, GIF and WebP files go as they are. Up to 10 per message, within Hermes' 10 MB request limit.
-  `/v1/runs` only takes a string, so a message with pictures uses the session stream instead of a
+  With an API key, `/v1/runs` only takes a string, so a message with pictures uses the session stream instead of a
   background run (if Cohort quits mid-reply, Hermes stops that reply).
 - **Documents** are sent as text in `<attached_file name="…">` blocks before your message: text and code
   files as they are, PDFs and Word/RTF documents by extracting their text. Hermes caps a turn at 64 KB of

@@ -4,20 +4,20 @@
 
 | Path | What |
 |---|---|
-| `Sources/HermesKit` | API client: models, SSE, version negotiation, error mapping, session classifier |
+| `Sources/HermesKit` | Hermes clients behind `HermesTransport`: `GatewayClient` (sign-in, WebSocket) and `HermesClient` (API key, SSE); models, errors, session classifier |
 | `Sources/CohortUI` | SwiftUI views and app state (shared by the app and the snapshot tool) |
 | `Sources/Cohort` | `@main` app and the Sparkle updater |
-| `Sources/CohortProbe` | `cohort-probe`: test HermesKit against a live server from the terminal |
+| `Sources/CohortProbe` | `cohort-probe`: test HermesKit against a server from the terminal |
 | `Sources/CohortSnapshot` | `cohort-snapshot`: render real UI states to PNGs without showing a window |
 | `Tests/HermesKitTests` | Parsing, errors and requests |
-| `Tests/CohortUITests` | App state against the mock server, which the tests start themselves (needs `python3`) |
+| `Tests/CohortUITests` | App state against the mock servers, which the tests start themselves (needs `python3`) |
 | `Scripts/mock_hermes_server.py` | Mock API server (profiles, cron sessions, SSE, image parts, `--legacy`). `POST /_mock/set` makes it fail on purpose: see `CFG` in the script |
+| `Scripts/mock_hermes_gateway.py` | Mock gateway, both kinds (`--dialect standalone\|webapp`), sign-in `admin` / `mock-password` |
 | `Scripts/build-app.sh` | Build `build/Cohort.app` (version stamping, universal builds, Sparkle, signing) |
 | `Scripts/build-number.sh`, `Scripts/test-build-number.sh` | Build number for a version, and its tests |
 | `Scripts/package-release.sh`, `Scripts/appcast.py` | Zip, DMG, checksums and the signed Sparkle appcast for a release |
 | `Scripts/release.sh` | Bump the version, tag and push: CI does the rest |
 | `Scripts/frame-screenshot.swift` | Put a window screenshot on a backdrop for the README |
-| `Prototypes/GatewayProbe` | Throwaway gateway client and what it proved. Its own package; the app doesn't use it |
 | `install.sh` | The `curl … \| bash` installer |
 | `.github/workflows/release.yml` | Builds and publishes a release for every `v*` tag |
 
@@ -58,6 +58,20 @@ python3 Scripts/mock_hermes_server.py --port 18643 --legacy &  # old build, chat
 swift run cohort-probe --sessions --jobs                       # uses .env (HERMES_API_ENDPOINT / HERMES_API_KEY)
 swift run cohort-snapshot --out /tmp/shots --mock http://127.0.0.1:18642 --legacy http://127.0.0.1:18643 --env .env
 ```
+
+Gateway:
+
+```sh
+python3 Scripts/mock_hermes_gateway.py --port 18650 --dialect webapp &
+swift run cohort-probe --gateway https://my-server.example --username-file U --password-file P          # reads only
+swift run cohort-probe --gateway https://my-server.example --username-file U --password-file P --write  # adds and deletes its own "Cohort test" chats
+swift run cohort-snapshot --out /tmp/shots --gateway http://127.0.0.1:18650
+```
+
+`--lab` adds checks that change bots and routines and need a scripted model. Use it only on a throwaway
+server. So too the app-level gateway tests, which run against the mocks unless `COHORT_GATEWAY_URL`,
+`COHORT_GATEWAY_USERNAME_FILE` and `COHORT_GATEWAY_PASSWORD_FILE` name a throwaway gateway
+(`COHORT_GATEWAY_RESTART`, a command that restarts it, adds the restart test).
 
 `.env` keys: `HERMES_API_ENDPOINT`, `HERMES_API_KEY`, optional `HERMES_PROFILE`, and `HERMES_KEY_<PROFILE>` for
 extra multiplexed profiles (each profile needs its own key).

@@ -27,7 +27,7 @@ public enum ConnectionState: Equatable {
 public final class AgentState: Identifiable {
     public let id: UUID
     public var account: AgentAccount
-    public private(set) var client: HermesClient
+    public private(set) var client: any HermesTransport
     public var connection: ConnectionState = .idle
     public var server: ServerInfo?
     /// Every session the server returned (including cron/sub-agent/empty).
@@ -54,12 +54,30 @@ public final class AgentState: Identifiable {
         self.client = HermesClient(endpoint: account.endpoint, apiKey: apiKey)
     }
 
+    init(account: AgentAccount, connection: GatewayConnection) {
+        self.id = account.id
+        self.account = account
+        self.client = GatewayClient(connection: connection, profile: account.endpoint.profile)
+    }
+
     func updateKey(_ key: String) {
         client = HermesClient(endpoint: account.endpoint, apiKey: key)
     }
 
+    /// Reach this bot through the gateway from now on.
+    func use(_ connection: GatewayConnection, at endpoint: HermesEndpoint, signIn: GatewaySignIn) {
+        account.endpoint = endpoint
+        account.signIn = signIn
+        client = GatewayClient(connection: connection, profile: endpoint.profile)
+        server = nil
+        attempt += 1
+        self.connection = .idle
+    }
+
     public var displayName: String {
         if let n = account.customName, !n.isEmpty { return n }
+        // A gateway knows the name its owner gave the bot.
+        if server?.gateway != nil, let name = server?.agentModelName, name != "hermes-agent", name != account.endpoint.profile { return name }
         let raw = account.endpoint.profile ?? (server?.agentModelName == "hermes-agent" ? nil : server?.agentModelName) ?? "Hermes"
         return Self.prettify(raw)
     }
@@ -93,6 +111,12 @@ public final class AgentState: Identifiable {
         if case .failed(.unauthorized(profileScoped: true)) = connection { return true }
         return false
     }
+
+    /// The gateway no longer accepts this Mac's session: the password has to be entered again.
+    public var needsSignIn: Bool { connection == .failed(.signInExpired) }
+
+    /// Waiting for you to enter something.
+    public var isLocked: Bool { needsKey || needsSignIn }
 
     /// The bot's colour as Hermes defines it for this profile.
     public var tint: Color { AgentAvatar.hermesColor(profile: account.endpoint.profile) }
@@ -143,6 +167,10 @@ public final class AppModel {
     private var seen: [String: Double]
     /// Per agent: when Cohort first loaded its chats. Anything older counts as read.
     @ObservationIgnored private var baselines: [String: Double]
+    /// One live connection per gateway sign-in.
+    @ObservationIgnored private var gateways: [UUID: GatewayConnection] = [:]
+    /// Per sign-in: saving renewed sessions, and listening for changed chats.
+    @ObservationIgnored private var gatewayTasks: [UUID: [Task<Void, Never>]] = [:]
     /// Hosts whose profile roster was already looked up this launch.
     @ObservationIgnored private var discoveredHosts: Set<String> = []
     /// "<base url>|<profile>" the user removed, so discovery doesn't bring them back.
@@ -191,7 +219,8 @@ public final class AppModel {
         self.appearance = AppearanceSettings(defaults: defaults, directory: store.directory)
         self.media = MediaStore(capturedDirectory: store.directory)
         for account in store.loadAccounts() {
-            let agent = AgentState(account: account, apiKey: secrets.key(for: account.id) ?? "")
+            let agent = account.signIn.map { AgentState(account: account, connection: gateway($0, at: account.endpoint.baseURL)) }
+                ?? AgentState(account: account, apiKey: secrets.key(for: account.id) ?? "")
             agent.customAvatar = loadAvatar(account.id)
             agents.append(agent)
         }
@@ -245,7 +274,7 @@ public final class AppModel {
         filtered(agents.filter { !$0.account.pinned })
             .sorted {
                 // Bots waiting for a key sink below the ones you can talk to.
-                if $0.needsKey != $1.needsKey { return !$0.needsKey }
+                if $0.isLocked != $1.isLocked { return !$0.isLocked }
                 return ($0.latest?.activityDate ?? $0.account.addedAt) > ($1.latest?.activityDate ?? $1.account.addedAt)
             }
     }
@@ -265,6 +294,7 @@ public final class AppModel {
     public func addAgent(address: String, profile: String?, apiKey: String) async throws -> AgentState {
         let endpoint = try HermesEndpoint.parse(address, profile: profile)
         if let existing = agents.first(where: { $0.account.endpoint == endpoint }) {
+            guard existing.account.signIn == nil else { throw HermesError.apiKeyForGateway }
             // Already listed (e.g. discovered and waiting for a key): just try the new key on it.
             guard existing.connection.error != nil else {
                 throw HermesError.server(status: 409, message: "This agent is already added.", code: nil)
@@ -290,6 +320,142 @@ public final class AppModel {
         return agent
     }
 
+    // MARK: Gateway
+
+    /// The connection for a sign-in, made the first time it's needed.
+    private func gateway(_ signIn: GatewaySignIn, at base: URL) -> GatewayConnection {
+        if let g = gateways[signIn.id] { return g }
+        let saved = secrets.key(for: signIn.id).flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) } ?? [:]
+        // Saved one at a time and in order: an old session overwriting a renewed one would sign you out.
+        let (renewed, renew) = AsyncStream<[String: String]>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let g = GatewayConnection(baseURL: base, cookies: saved) { renew.yield($0) }
+        gateways[signIn.id] = g
+        gatewayTasks[signIn.id] = [Task { [weak self] in
+            for await cookies in renewed { self?.saveSession(cookies, signIn.id) }
+        }]
+        return g
+    }
+
+    private func saveSession(_ cookies: [String: String], _ id: UUID) {
+        guard gateways[id] != nil, let data = try? JSONEncoder().encode(cookies) else { return }
+        secrets.setKey(String(decoding: data, as: UTF8.self), for: id)
+    }
+
+    /// Hear about changed chats from the gateway instead of asking every few seconds.
+    private func listen(_ id: UUID) {
+        guard let g = gateways[id], gatewayTasks[id]?.count == 1 else { return }
+        gatewayTasks[id]?.append(Task { [weak self] in
+            for await _ in await g.changes() {
+                guard !Task.isCancelled else { return }
+                await self?.gatewayChanged(id)
+                // A busy server announces changes constantly; newer ones wait here meanwhile.
+                try? await Task.sleep(for: Self.gatewayPause)
+            }
+        })
+    }
+
+    static var gatewayPause: Duration = .seconds(3)
+
+    private func gatewayChanged(_ id: UUID) async {
+        for agent in agents where agent.account.signIn?.id == id {
+            if agent.connection == .connected {
+                await poll(agent)
+            } else if !agent.isLocked, agent.connection != .connecting {
+                await connect(agent)
+            }
+        }
+    }
+
+    private func forgetGateway(_ id: UUID) {
+        let g = gateways.removeValue(forKey: id)
+        gatewayTasks.removeValue(forKey: id)?.forEach { $0.cancel() }
+        secrets.removeKey(for: id)
+        // End the session on the server too.
+        Task { await g?.signOut() }
+    }
+
+    /// Sign in to a gateway and add every bot on it. Signing in again to one that's already here renews
+    /// its session. Bots of the same server that were added with an API key move over, keeping their
+    /// name, picture, pin and what you've read.
+    @discardableResult
+    public func signIn(address: String, username: String, password: String) async throws -> AgentState {
+        let base = try HermesEndpoint.parse(address).baseURL
+        let existing = agents.first { $0.account.signIn != nil && $0.account.endpoint.baseURL == base }
+        let signIn = GatewaySignIn(id: existing?.account.signIn?.id ?? UUID(), username: username)
+        let g = gateway(signIn, at: base)
+        do {
+            try await g.signIn(username: username, password: password)
+        } catch {
+            if existing == nil { forgetGateway(signIn.id) }
+            // A page's address copied from a browser (…/chat): try the server it's on.
+            if existing == nil, case HermesError.notHermes = error, !base.path().isEmpty, base.path() != "/",
+               var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) {
+                comps.path = ""
+                if let root = comps.string { return try await self.signIn(address: root, username: username, password: password) }
+            }
+            throw error
+        }
+        saveSession(await g.cookies, signIn.id)
+        let profiles: [GatewayProfile]
+        do {
+            profiles = try await g.profiles()
+        } catch {
+            if existing == nil { forgetGateway(signIn.id) }
+            throw error
+        }
+        if existing == nil {
+            // Asked for again, so bots removed earlier come back.
+            dismissedProfiles = dismissedProfiles.filter { !$0.hasPrefix(base.absoluteString + "|") }
+            defaults.set(Array(dismissedProfiles), forKey: "dismissedProfiles")
+        }
+        for agent in agents where agent.account.signIn?.id == signIn.id { agent.account.signIn = signIn }
+        discoveredHosts.insert(base.absoluteString)
+        await add(profiles, signIn, at: base, through: g)
+        persist()
+        let mine = agents.filter { $0.account.signIn?.id == signIn.id }
+        guard let first = mine.first(where: { $0.account.endpoint.profile == nil }) ?? mine.first else {
+            forgetGateway(signIn.id)
+            throw HermesError.notHermes(detail: "It has no bots.")
+        }
+        if existing == nil || selection == nil { selection = .agent(first.id) }
+        await withTaskGroup(of: Void.self) { group in
+            for agent in mine { group.addTask { await self.connect(agent) } }
+        }
+        if refreshTask != nil { listen(signIn.id) }
+        return first
+    }
+
+    /// Add the bots that aren't here yet.
+    @discardableResult
+    private func add(_ profiles: [GatewayProfile], _ signIn: GatewaySignIn, at base: URL, through g: GatewayConnection) async -> [AgentState] {
+        var added: [AgentState] = []
+        for p in profiles.sorted(by: { $0.isDefault && !$1.isDefault }) {
+            let endpoint = HermesEndpoint(baseURL: base, profile: p.name)
+            guard !agents.contains(where: { $0.account.endpoint == endpoint && $0.account.signIn != nil }),
+                  !dismissedProfiles.contains(dismissKey(endpoint)), !p.isParked else { continue }
+            // The same bot, added with a key: its API server is on the same machine, on another port.
+            if let old = agents.first(where: { $0.account.signIn == nil && $0.account.endpoint.profile == endpoint.profile
+                && $0.account.endpoint.baseURL.host() == base.host() }), await hasSameChats(old, as: GatewayClient(connection: g, profile: p.name)) {
+                old.use(g, at: endpoint, signIn: signIn)
+                secrets.removeKey(for: old.id)
+                // Replies in progress were the API server's to follow. They end up in the chat either way.
+                for run in pendingRuns where run.agentID == old.id { runEnded(run.runID) }
+                added.append(old)
+                continue
+            }
+            let agent = AgentState(account: AgentAccount(endpoint: endpoint, signIn: signIn), connection: g)
+            agents.append(agent)
+            added.append(agent)
+        }
+        return added
+    }
+
+    /// Two Hermes servers can share a machine. If we know the bot's chats, the gateway has to have some of them.
+    private func hasSameChats(_ agent: AgentState, as other: GatewayClient) async -> Bool {
+        guard !agent.allSessions.isEmpty, let theirs = try? await other.listSessions(limit: 100).data else { return true }
+        return !Set(agent.allSessions.map(\.id)).isDisjoint(with: theirs.map(\.id))
+    }
+
     // MARK: Profile discovery
 
     private func dismissKey(_ e: HermesEndpoint) -> String { "\(e.baseURL.absoluteString)|\(e.profile ?? "default")" }
@@ -301,16 +467,28 @@ public final class AppModel {
         let base = agent.account.endpoint.baseURL
         guard !discoveredHosts.contains(base.absoluteString) else { return }
         discoveredHosts.insert(base.absoluteString)
+        if let signIn = agent.account.signIn {
+            guard let g = gateways[signIn.id], let profiles = try? await g.profiles(), gateways[signIn.id] != nil else { return }
+            let found = await add(profiles, signIn, at: base, through: g)
+            if !found.isEmpty { persist() }
+            for agent in found { await connect(agent) }
+            return
+        }
         guard let names = await ProfileDiscovery.discover(near: agent.account.endpoint) else { return }
         let donorKey = secrets.key(for: agent.id) ?? ""
         for name in names {
             let endpoint = HermesEndpoint(baseURL: base, profile: name)
-            guard !agents.contains(where: { $0.account.endpoint == endpoint }),
+            guard !agents.contains(where: { $0.account.endpoint == endpoint }), !isReachedThroughGateway(endpoint),
                   !dismissedProfiles.contains(dismissKey(endpoint)) else { continue }
             let shared = (try? await HermesClient(endpoint: endpoint, apiKey: donorKey).negotiate()) != nil
             let found = addAgentUnverified(endpoint: endpoint, apiKey: shared ? donorKey : "")
             await connect(found)
         }
+    }
+
+    private func isReachedThroughGateway(_ endpoint: HermesEndpoint) -> Bool {
+        agents.contains { $0.account.signIn != nil && $0.account.endpoint.profile == endpoint.profile
+            && $0.account.endpoint.baseURL.host() == endpoint.baseURL.host() }
     }
 
     /// Add an agent without contacting the server first (it connects in the background and
@@ -331,6 +509,10 @@ public final class AppModel {
         secrets.removeKey(for: agent.id)
         if let url = store.avatarURL(for: agent.id) { try? FileManager.default.removeItem(at: url) }
         agents.removeAll { $0.id == agent.id }
+        if let id = agent.account.signIn?.id, !agents.contains(where: { $0.account.signIn?.id == id }) {
+            forgetGateway(id)
+            discoveredHosts.remove(agent.account.endpoint.baseURL.absoluteString)
+        }
         if selection?.agentID == agent.id { selection = agents.first.map { .agent($0.id) } }
         persist()
     }
@@ -386,7 +568,7 @@ public final class AppModel {
         let attempt = agent.attempt
         // A bot waiting for a key keeps its key field: swapping it for a spinner on every retry
         // would throw away what's been typed.
-        if !agent.needsKey { agent.connection = .connecting }
+        if !agent.isLocked { agent.connection = .connecting }
         do {
             let server = try await agent.client.negotiate()
             guard attempt == agent.attempt else { return }
@@ -449,17 +631,18 @@ public final class AppModel {
         }
     }
 
-    /// Connect everything, then stay live: a cheap poll of the newest sessions every few seconds
+    /// Connect everything, then stay live. Gateways announce changes (`listen`). With an API key: a cheap poll of the newest sessions every few seconds
     /// while Cohort is frontmost (Hermes' REST API has no push channel for an API-key client), and
     /// a full per-platform refresh about once a minute.
     public func start() {
         guard refreshTask == nil else { return }
         refreshTask = Task {
             await connectAll()
+            for id in gateways.keys { listen(id) }
             if selection == nil, let first = pinnedAgents.first ?? otherAgents.first { selection = .agent(first.id) }
             for bot in pendingBots where bot.failure == nil { watch(bot) }
             for agent in agents where agent.server != nil { scanSourcesIfNeeded(agent) }
-            var lastFull = Date()
+            var lastFull = Date(), lastGateway = Date()
             while !Task.isCancelled {
                 let active = NSApp?.isActive ?? true
                 try? await Task.sleep(for: .seconds(active ? 4 : 20))
@@ -467,15 +650,18 @@ public final class AppModel {
                     lastFull = Date()
                     await refreshAll()
                 } else {
-                    await pollAll()
+                    // Gateways say when something changed; asking now and then catches what they missed.
+                    let gatewaysToo = Date().timeIntervalSince(lastGateway) > (active ? 30 : 120)
+                    if gatewaysToo { lastGateway = Date() }
+                    await pollAll(gatewaysToo: gatewaysToo)
                 }
             }
         }
     }
 
-    public func pollAll() async {
+    public func pollAll(gatewaysToo: Bool = true) async {
         await withTaskGroup(of: Void.self) { group in
-            for agent in agents where agent.connection == .connected { group.addTask { await self.poll(agent) } }
+            for agent in agents where agent.connection == .connected && (gatewaysToo || agent.account.signIn == nil) { group.addTask { await self.poll(agent) } }
         }
     }
 
@@ -852,6 +1038,7 @@ public final class AppModel {
     }
 
     /// Start setting up a bot and return as soon as the agent has been asked (a second or two).
+    /// A gateway makes the bot itself, so there it's ready on return.
     ///
     /// Hermes has no profile-creation endpoint on the API server, so the host agent runs
     /// `hermes profile create … --clone` in a visible "Create bot" chat. A clone copies config,
@@ -867,6 +1054,7 @@ public final class AppModel {
         if pendingBots.contains(where: { $0.profile == name && $0.baseURL == base && $0.failure == nil }) {
             throw HermesError.server(status: 409, message: "“\(displayName)” is already being set up.", code: nil)
         }
+        guard host.account.signIn == nil else { return try await createGatewayBot(name, displayName: displayName, purpose: purpose, on: host) }
         if await ProfileDiscovery.exists(name, at: base) {
             throw HermesError.server(status: 409, message: "A bot called “\(name)” already exists on this server.", code: nil)
         }
@@ -882,6 +1070,24 @@ public final class AppModel {
         savePendingBots()
         Task { await refresh(host) }
         watch(bot)
+    }
+
+    /// A gateway makes the bot itself, in a few seconds.
+    private func createGatewayBot(_ name: String, displayName: String, purpose: String, on host: AgentState) async throws {
+        guard let signIn = host.account.signIn, let g = gateways[signIn.id] else { throw HermesError.signInExpired }
+        if try await g.profiles().contains(where: { $0.name == name }) {
+            throw HermesError.server(status: 409, message: "A bot called “\(name)” already exists on this server.", code: nil)
+        }
+        try await g.createProfile(name, from: host.account.endpoint.profile ?? ProfileDiscovery.defaultProfile,
+                                  description: purpose.trimmingCharacters(in: .whitespacesAndNewlines))
+        let endpoint = HermesEndpoint(baseURL: host.account.endpoint.baseURL, profile: name)
+        dismissedProfiles.remove(dismissKey(endpoint))
+        defaults.set(Array(dismissedProfiles), forKey: "dismissedProfiles")
+        let agent = AgentState(account: AgentAccount(endpoint: endpoint, customName: displayName, signIn: signIn), connection: g)
+        withAnimation(.smooth) { agents.append(agent) }
+        persist()
+        selection = .agent(agent.id)
+        await connect(agent)
     }
 
     /// Poll until the new profile answers, then connect it. Gives up if the agent stops working
@@ -907,10 +1113,18 @@ public final class AppModel {
     }
 
     private func finishBot(_ bot: PendingBot, host: AgentState) async {
-        let endpoint = HermesEndpoint(baseURL: bot.baseURL, profile: bot.profile)
+        // The bot that was asked to do it has moved to a gateway since: this one is there too.
+        let signIn = host.account.signIn, g = signIn.flatMap { gateways[$0.id] }
+        let endpoint = HermesEndpoint(baseURL: g == nil ? bot.baseURL : host.account.endpoint.baseURL, profile: bot.profile)
         dismissedProfiles.remove(dismissKey(endpoint))
         defaults.set(Array(dismissedProfiles), forKey: "dismissedProfiles")
-        let agent = agents.first { $0.account.endpoint == endpoint }
+        let made = signIn.flatMap { s in g.map { AgentState(account: AgentAccount(endpoint: endpoint, customName: bot.displayName, signIn: s), connection: $0) } }
+        let known = agents.first { $0.account.endpoint == endpoint && ($0.account.signIn == nil) == (g == nil) }
+        if known == nil, let made {
+            agents.append(made)
+            persist()
+        }
+        let agent = known ?? made
             ?? addAgentUnverified(endpoint: endpoint, apiKey: secrets.key(for: host.id) ?? "", name: bot.displayName)
         withAnimation(.smooth) { pendingBots.removeAll { $0.id == bot.id } }
         savePendingBots()

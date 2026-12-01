@@ -77,6 +77,8 @@ public struct ServerInfo: Sendable, Hashable {
     public var tier: Tier
     public var canListJobs: Bool
     public var features: [String: Bool]
+    /// Reached through the gateway with a sign-in, rather than the API server with a key.
+    public var gateway: GatewayConnection.Dialect?
 
     public var canBrowseHistory: Bool { tier != .chatOnly }
 
@@ -90,9 +92,12 @@ public struct ServerInfo: Sendable, Hashable {
     /// every other chat answers 409 `permission_denied`. They are the builds that advertise
     /// `run_unknown_resolution` (checked in 0.22.0, which has neither, and 0.22.7 to 0.23.5, which
     /// have both). Older builds accept replies anywhere, so absence means "writable".
-    public var enforcesChatOrigin: Bool { features["run_unknown_resolution"] == true }
+    /// A gateway sign-in is you, so it may write in any of your chats.
+    public var enforcesChatOrigin: Bool { gateway == nil && features["run_unknown_resolution"] == true }
     public var canSteer: Bool { supportsRuns && features["run_steer"] == true }
     public var canResolveUnknownRuns: Bool { features["run_unknown_resolution"] == true }
+    /// Runs take pictures too (the API server's take only text).
+    public var runsTakePictures: Bool { gateway != nil }
     public var canPickModel: Bool { features["model_options"] == true }
     public var canListSkills: Bool { features["skills_api"] == true }
 
@@ -302,13 +307,16 @@ public final class HermesClient: Sendable {
             .init(name: "include_compacted", value: "true"),
             .init(name: "limit", value: "\(limit)"), .init(name: "offset", value: "\(offset)")],
             as: HermesMessageList.self)
-        let sorted = list.data.enumerated().sorted { a, b in
+        // A server that ignored `order` hands back oldest-first already; this handles both.
+        return MessagePage(messages: Self.oldestFirst(list.data), hasEarlier: list.data.count >= limit)
+    }
+
+    static func oldestFirst(_ rows: [HermesMessage]) -> [HermesMessage] {
+        rows.enumerated().sorted { a, b in
             let ta = a.element.timestamp?.date, tb = b.element.timestamp?.date
             if let ta, let tb, ta != tb { return ta < tb }
             return a.offset > b.offset   // "latest" order: later index = older
         }.map(\.element)
-        // A server that ignored `order` hands back oldest-first already; the sort above handles both.
-        return MessagePage(messages: sorted, hasEarlier: list.data.count >= limit)
     }
 
     public struct MessagePage: Sendable {
@@ -460,6 +468,18 @@ public final class HermesClient: Sendable {
 
         enum CodingKeys: String, CodingKey {
             case run_id, status, session_id, output, error, admission_id, execution_generation, pending_controls, pending_steer
+        }
+
+        public init(run_id: String?, status: String, session_id: String? = nil, output: String? = nil, error: String? = nil,
+                    admission_id: String? = nil, execution_generation: Int? = nil, pending_controls: [RunPrompt]? = nil) {
+            self.run_id = run_id
+            self.status = status
+            self.session_id = session_id
+            self.output = output
+            self.error = error
+            self.admission_id = admission_id
+            self.execution_generation = execution_generation
+            self.pending_controls = pending_controls
         }
 
         public init(from decoder: Decoder) throws {
