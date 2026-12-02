@@ -84,7 +84,10 @@ public final class GatewayClient: HermesTransport {
                 let next = try await page(limit: 100, offset: offset, extra: ["exclude_sources": Self.automated])
                 if next.sessions.isEmpty { break }
                 let known = Set(rows.map(\.id))
-                rows += next.sessions.filter { !known.contains($0.id) }
+                let new = next.sessions.filter { !known.contains($0.id) }
+                // Nothing new under a total that says there's more: asking again would never end.
+                if new.isEmpty { break }
+                rows += new
                 offset += 100
             }
             await cache.store(rows, full: true, asked: started)

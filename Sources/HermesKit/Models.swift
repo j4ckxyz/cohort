@@ -52,10 +52,12 @@ public struct FlexibleDate: Codable, Sendable, Hashable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if let n = try? c.decode(Double.self) {
-            date = Self.fromEpoch(n)
+            guard let d = Self.fromEpoch(n) else { throw DecodingError.dataCorruptedError(in: c, debugDescription: "Not a date: \(n)") }
+            date = d
         } else if let s = try? c.decode(String.self) {
             if let n = Double(s) {
-                date = Self.fromEpoch(n)
+                guard let d = Self.fromEpoch(n) else { throw DecodingError.dataCorruptedError(in: c, debugDescription: "Not a date: \(s)") }
+                date = d
             } else if let d = Self.parseISO(s) {
                 date = d
             } else {
@@ -71,9 +73,12 @@ public struct FlexibleDate: Codable, Sendable, Hashable {
         try c.encode(date.timeIntervalSince1970)
     }
 
-    private static func fromEpoch(_ n: Double) -> Date {
+    private static func fromEpoch(_ n: Double) -> Date? {
         // Milliseconds sneak in from some JS-side writers.
-        Date(timeIntervalSince1970: n > 100_000_000_000 ? n / 1000 : n)
+        let seconds = n > 100_000_000_000 ? n / 1000 : n
+        // "nan", "inf" and 1e300 read as numbers too, and nothing that shows a date expects them.
+        guard seconds.isFinite, abs(seconds) < 100_000_000_000 else { return nil }
+        return Date(timeIntervalSince1970: seconds)
     }
 
     private static func parseISO(_ s: String) -> Date? {
@@ -251,7 +256,8 @@ public struct HermesMessage: Decodable, Sendable, Hashable, Identifiable {
 
     public var id: String {
         switch rawID {
-        case .number(let n): String(Int(n))
+        // Not `Int(n)`: that ends the app on a number too large for one.
+        case .number(let n): Int(exactly: n.rounded(.towardZero)).map { String($0) } ?? String(n)
         case .string(let s): s
         default: "\(role)-\(timestamp?.date.timeIntervalSince1970 ?? 0)-\(text.hashValue)"
         }
@@ -377,8 +383,8 @@ public struct HermesJob: Decodable, Sendable, Hashable, Identifiable {
             originPlatform = o["platform"]?.stringValue
             originChatName = o["chat_name"]?.stringValue
         }
-        if case .object(let o)? = try? c.decodeIfPresent(JSONValue.self, forKey: .repeat), case .number(let n)? = o["completed"] {
-            runCount = Int(n)
+        if case .object(let o)? = try? c.decodeIfPresent(JSONValue.self, forKey: .repeat), let n = o["completed"]?.intValue {
+            runCount = n
         }
         if case .object(let o)? = try? c.decodeIfPresent(JSONValue.self, forKey: .latest_execution) {
             lastDeliveryOutcome = o["delivery_outcome"]?.stringValue
@@ -531,7 +537,7 @@ public enum CronDescriber {
         if let m = Int(min), hour == "*", dow == "*" {
             return "every hour at :\(String(format: "%02d", m))"
         }
-        guard let m = Int(min) else { return nil }
+        guard let m = Int(min), (0...59).contains(m) else { return nil }
         let hours = hour.split(separator: ",").compactMap { Int($0) }
         guard !hours.isEmpty, hours.count == hour.split(separator: ",").count, hours.allSatisfy({ (0...23).contains($0) }) else { return nil }
         let times = hours.map { time($0, m, locale) }

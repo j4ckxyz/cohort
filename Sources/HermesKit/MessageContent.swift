@@ -245,11 +245,16 @@ public struct MessageContent: Equatable, Sendable {
                 "doc", "docx", "xls", "xlsx", "ppt", "pptx", "svg"])).sorted().joined(separator: "|")
     /// Mirrors Hermes' MEDIA_TAG_CLEANUP_RE: an optionally quoted or backticked absolute path.
     static let mediaTagRE = try! NSRegularExpression(
-        pattern: #"[`"'*_]{0,3}MEDIA:\s*(?:`([^`\n]+)`|"([^"\n]+)"|'([^'\n]+)'|((?:~/|/)[^\s`"'*<>]+?\.(?:"# + pathExts + #")))(?=[\s`"'*_,;:)\]}\[]|$)[`"'*_]{0,3}"#,
+        pattern: #"[`"'*_]{0,3}MEDIA:\s*(?:`([^`\n]{1,1024})`|"([^"\n]{1,1024})"|'([^'\n]{1,1024})'|((?:~/|/)[^\s`"'*<>]{1,1024}?\.(?:"# + pathExts + #")))(?=[\s`"'*_,;:)\]}\[]|$)[`"'*_]{0,3}"#,
         options: [.caseInsensitive])
-    static let markdownImageRE = try! NSRegularExpression(pattern: #"!\[([^\]\n]*)\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+"[^"\n]*")?\s*\)"#)
+    /// No run of characters here takes in the one that starts the pattern over, and those in the two patterns around it
+    /// have a longest length. Without that, a long line of `![` or of `MEDIA:/` is read to its end from each of them in
+    /// turn, which for 100 KB took most of a minute with the window frozen, each time the chat was opened.
+    /// (The address has no longest length: a picture can be written out whole in one.)
+    static let markdownImageRE = try! NSRegularExpression(
+        pattern: #"!\[([^\[\]\n]*)\]\(\s{0,100}(<[^<>\n]+>|(?:[^()\s]++|\([^()\s]*+\))+)(?:\s{1,100}"[^"\n]{0,1000}")?\s{0,100}\)"#)
     static let attachedRE = try! NSRegularExpression(
-        pattern: #"\[(?:Image|Photo|Video|File|Audio) attached at: ([^\]\n]+)\](?:\n\[[^\]\n]{1,40}\])?"#, options: [.caseInsensitive])
+        pattern: #"\[(?:Image|Photo|Video|File|Audio) attached at: ([^\]\n]{1,1024}+)\](?:\n\[[^\]\n]{1,40}\])?"#, options: [.caseInsensitive])
     static let imageNoteRE = try! NSRegularExpression(
         pattern: #"\A\s*\[The user (?:(?:sent|attached) an image(?! but)[\s\S]*?\]\n\[If you need a closer look, use vision_analyze with image_url: ([^\n]+?)(?: ~)?\]|sent an image but [^\n]*? image_url: ([^\n]+?)\])(?:\s+|\z)"#)
     static let imageRefRE = try! NSRegularExpression(

@@ -73,9 +73,9 @@ public final class MediaStore {
             let file = imageDir?.appending(path: key)
             if let file, let cached = NSImage(contentsOf: file) {
                 image = cached
-            } else if let (data, response) = try? await session.data(from: url),
+            } else if let (data, response) = try? await session.data(from: url, upTo: Self.maxBytes),
                       (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-                      data.count <= Self.maxBytes, let fetched = NSImage(data: data) {
+                      let fetched = NSImage(data: data) {
                 if let file { try? data.write(to: file) }
                 image = fetched
             } else {
@@ -264,5 +264,29 @@ public final class MediaStore {
         case "image/bmp": "bmp"
         default: "png"
         }
+    }
+}
+
+extension URLSession {
+    /// What's at `url`, or nothing if there's more of it than `limit`: the download stops there.
+    ///
+    /// `data(from:)` reads whatever the server sends into memory before anyone can look at its size,
+    /// and a link in a message can point at a file of any size, or at something that never ends.
+    @concurrent nonisolated func data(from url: URL, upTo limit: Int) async throws -> (Data, URLResponse)? {
+        let (bytes, response) = try await bytes(from: url)
+        guard response.expectedContentLength <= Int64(limit) else {
+            bytes.task.cancel()
+            return nil
+        }
+        var data = Data()
+        if response.expectedContentLength > 0 { data.reserveCapacity(Int(response.expectedContentLength)) }
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count > limit {
+                bytes.task.cancel()
+                return nil
+            }
+        }
+        return (data, response)
     }
 }

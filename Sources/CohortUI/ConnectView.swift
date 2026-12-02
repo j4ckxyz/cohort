@@ -224,7 +224,7 @@ struct SignInAgainView: View {
             SignInFields(agent: agent)
         }
         .padding(40)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollsWhenShort()
         .navigationTitle(agent.displayName)
         .navigationSubtitle("Signed Out")
     }

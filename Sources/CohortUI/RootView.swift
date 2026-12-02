@@ -16,12 +16,13 @@ public struct RootView: View {
                     .frame(minWidth: 640, minHeight: 560)
             } else {
                 NavigationSplitView {
-                    SidebarView()
+                    SidebarView().columnLimits(width: 290)
                 } detail: {
-                    DetailView(item: model.selection)
+                    DetailView(item: model.selection).columnLimits(width: 600)
                 }
                 .inspector(isPresented: $model.showInspector) {
                     InspectorView()
+                        .columnLimits(width: 280)
                         .inspectorColumnWidth(min: 240, ideal: 280, max: 360)
                 }
                 // With an id, so View ▸ Customize Toolbar works.
@@ -58,6 +59,7 @@ public struct RootView: View {
                 openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
             }
+            model.canShowMainWindow = true
         }
         .sheet(isPresented: $model.presentingAddServer) { AddServerSheet() }
         .sheet(isPresented: $model.presentingNewBot) { NewBotSheet() }

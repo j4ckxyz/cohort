@@ -399,25 +399,26 @@ extension GatewayConnection {
             return
         }
         let parts = requestID.split(separator: "#", maxSplits: 1).map(String.init)
-        guard var asked = live.asked[parts[0]] else { throw gone() }
+        // An id of nothing but "#" splits into no parts at all.
+        guard let request = parts.first, var asked = live.asked[request] else { throw gone() }
         if prompt.kind == .approval {
-            try await answer(parts[0], result: .object(["choice": .string(value)]))
-            live.asked[parts[0]] = nil
+            try await answer(request, result: .object(["choice": .string(value)]))
+            live.asked[request] = nil
             settle(requestID, on: run)
             return
         }
         // Several questions come as one request, answered together.
         asked.answers[parts.count > 1 ? parts[1] : ""] = value.isEmpty ? .null : .string(value)
-        live.asked[parts[0]] = asked
+        live.asked[request] = asked
         let left = asked.params["questions"].arrayValue.contains { asked.answers[$0["qid"].stringValue ?? ""] == nil }
         if left {
             settle(requestID, on: run)
-            nextQuestion(parts[0], live, run)
+            nextQuestion(request, live, run)
         } else {
             let given = asked.answers.filter { $0.value != .null }
-            try await answer(parts[0], result: given.isEmpty ? .object([:])
+            try await answer(request, result: given.isEmpty ? .object([:])
                 : .object(["answers": .object(asked.answers), "outcome": .string("submitted")]))
-            live.asked[parts[0]] = nil
+            live.asked[request] = nil
             settle(requestID, on: run)
         }
     }

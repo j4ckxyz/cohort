@@ -52,18 +52,24 @@ public final class FaviconStore {
     }
 
     private func get(_ url: URL) async -> Data? {
-        guard let (data, response) = try? await session.data(from: url),
+        guard let (data, response) = try? await session.data(from: url, upTo: 2_000_000),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else { return nil }
         return data
     }
 
+    /// The address in the first `<link rel="…icon…" href="…">`.
+    ///
+    /// Read a tag at a time, and never far: one pattern over the whole page reads to its end from every
+    /// `<link` in turn, and a page written for it (they come from whatever a message links to) held the app for a minute.
     static func iconHref(in html: String) -> String? {
-        let pattern = #"<link\b[^>]*\brel=["']?[^"'>]*\bicon\b[^>]*>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
-        for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
-            guard let r = Range(match.range, in: html) else { continue }
-            let tag = String(html[r])
-            if let href = tag.firstMatch(of: /href=["']([^"']+)["']/)?.1 { return String(href) }
+        var rest = html[...]
+        while let start = rest.range(of: "<link", options: .caseInsensitive) {
+            rest = rest[start.upperBound...]
+            let near = rest.prefix(1024)
+            guard let end = near.firstIndex(where: { $0 == ">" || $0 == "<" }), near[end] == ">" else { continue }
+            let tag = near[..<end]
+            guard tag.contains(/\brel=["']?[^"'>]*\bicon\b/.ignoresCase()) else { continue }
+            if let href = tag.firstMatch(of: /href=["']([^"']+)["']/.ignoresCase())?.1 { return String(href) }
         }
         return nil
     }

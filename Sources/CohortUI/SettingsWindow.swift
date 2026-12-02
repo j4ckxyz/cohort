@@ -133,7 +133,8 @@ public struct SettingsView: View {
                 }
             }
             .navigationTitle(navigation.selectedTab.title)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            // Limits of its own, like the main window's columns: see `columnLimits`.
+            .frame(minWidth: 0, idealWidth: 530, maxWidth: .infinity, minHeight: 0, idealHeight: 420, maxHeight: .infinity, alignment: .topLeading)
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 720, minHeight: 420)

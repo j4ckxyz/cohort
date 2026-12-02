@@ -12,7 +12,7 @@ public protocol Notifier: AnyObject {
 
 /// Notification Centre and the Dock badge. Only works in a real .app bundle.
 public final class SystemNotifier: NSObject, Notifier, UNUserNotificationCenterDelegate {
-    private let center = UNUserNotificationCenter.current()
+    private let center: UNUserNotificationCenter
     private let open: (SidebarItem) -> Void
     private var authorized: Bool?
 
@@ -20,6 +20,8 @@ public final class SystemNotifier: NSObject, Notifier, UNUserNotificationCenterD
     public init?(open: @escaping (SidebarItem) -> Void) {
         guard Bundle.main.bundleIdentifier != nil, Bundle.main.bundleURL.pathExtension == "app" else { return nil }
         self.open = open
+        // Only now: asked for outside an app, it raises an exception rather than returning.
+        center = UNUserNotificationCenter.current()
         super.init()
         center.delegate = self
     }

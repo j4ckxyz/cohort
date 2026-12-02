@@ -38,7 +38,10 @@ FILES = {}          # path -> (mime, base64)
 PROFILES = {}       # name -> {"chats": {id: Chat}, "jobs": []}
 ROW = [0]
 CFG = {"parked": [], "refuse": 0, "lose_tickets": 0, "fail_files": 0, "slow_files": 0, "files_asked": 0,
-       "upload_route": True, "refuse_files": [], "files_taken": []}
+       "upload_route": True, "refuse_files": [], "files_taken": [],
+       # A gateway that misbehaves: the same page of chats whatever is asked for, under a total that says there are more,
+       # and a live connection that is taken and then dropped.
+       "endless_pages": 0, "pages_asked": 0, "hang_up": 0, "sockets": 0}
 
 
 def now():
@@ -214,6 +217,7 @@ class Socket:
         self.send({"jsonrpc": "2.0", "method": "event", "params": {"type": "gateway.ready", "payload": dict(
             {"replay_epoch": EPOCH}, **({"session_authority": True} if WEBAPP else {}))}})
         SOCKETS.add(self)
+        CFG["sockets"] += 1
         try:
             while True:
                 f = self.read()
@@ -226,6 +230,8 @@ class Socket:
                     if "EARLY" in ((f.get("params") or {}).get("text") or ""):
                         time.sleep(0.5)    # the turn is under way before the sender hears it was taken
                     self.send({"jsonrpc": "2.0", "id": f["id"], "result": r})
+                    if CFG["hang_up"] and f["method"] == "client.capabilities":
+                        raise ConnectionError
                 except Refused as e:
                     self.send({"jsonrpc": "2.0", "id": f["id"], "error": {"code": e.code, "message": e.message, "data": {"reason": e.reason}}})
         except (ConnectionError, OSError, ValueError):
@@ -499,6 +505,9 @@ class Handler(BaseHTTPRequestHandler):
             if "source" in q:
                 rows = [c for c in rows if c.source == q["source"]]
             at, n = int(q.get("offset", 0)), int(q.get("limit", 20))
+            CFG["pages_asked"] += 1
+            if CFG["endless_pages"]:
+                return self.out({"sessions": [c.row() for c in rows[:n]], "total": 10 ** 9})
             return self.out({"sessions": [c.row() for c in rows[at:at + n]], "total": len(rows)})
         if path.startswith("/api/sessions/"):
             parts = [unquote(x) for x in path.split("/")[3:]]

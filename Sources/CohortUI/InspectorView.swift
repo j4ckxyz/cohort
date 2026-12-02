@@ -126,8 +126,8 @@ private struct AgentInspector: View {
     }
 }
 
-private extension HermesSession {
-    var agentUsage: Bool { (input_tokens ?? 0) + (output_tokens ?? 0) > 0 || cost != nil }
+extension HermesSession {
+    var agentUsage: Bool { (input_tokens ?? 0) > 0 || (output_tokens ?? 0) > 0 || cost != nil }
 }
 
 /// What the open chat has used so far.

@@ -78,7 +78,7 @@ struct NeedsKeyView: View {
                 .frame(maxWidth: 420)
         }
         .padding(40)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollsWhenShort()
         .navigationTitle(agent.displayName)
         .navigationSubtitle("Locked")
     }
@@ -118,6 +118,7 @@ struct AgentErrorView: View {
                 Button("Setup Help") { model.presentingHelp = true }
             }
         }
+        .scrollsWhenShort()
     }
 }
 
@@ -307,7 +308,8 @@ struct ConversationView: View {
     }
 
     private func dateHeader(at index: Int) -> String? {
-        guard let date = conversation.items[index].date else { return nil }
+        // Rows are made as they scroll into view, which can be after the chat got shorter.
+        guard conversation.items.indices.contains(index), let date = conversation.items[index].date else { return nil }
         if index > 0, let prev = conversation.items[index - 1].date, date.timeIntervalSince(prev) < 3600 { return nil }
         let cal = Calendar.current
         if cal.isDateInToday(date) { return date.formatted(date: .omitted, time: .shortened) }

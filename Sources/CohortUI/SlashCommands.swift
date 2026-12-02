@@ -105,7 +105,9 @@ final class SlashMenu {
         let changed = text != self.text
         self.text = text
         if dismissed != nil, dismissed != text { dismissed = nil }
-        let found = dismissed == nil ? SlashSuggestion.matching(text, in: commands) : []
+        // Two providers can offer a model of one name, and a list can't hold two rows alike.
+        var seen = Set<String>()
+        let found = (dismissed == nil ? SlashSuggestion.matching(text, in: commands) : []).filter { seen.insert($0.id).inserted }
         if found != suggestions { suggestions = found }
         // Typing goes back to the best match. An argument starts with none: Return sends what you typed.
         if changed || current == nil { selected = text.contains(" ") ? nil : suggestions.first?.id }

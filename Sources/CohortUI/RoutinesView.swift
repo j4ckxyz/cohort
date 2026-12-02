@@ -407,7 +407,9 @@ private struct RoutineDetailView: View {
     private func loadRuns() async {
         loading = true
         do {
-            runs = try await agent.client.routineRuns(of: job)
+            // Read a page at a time, so a run that starts meanwhile comes twice.
+            var seen = Set<String>()
+            runs = try await agent.client.routineRuns(of: job).filter { seen.insert($0.id).inserted }
             loadError = nil
         } catch let e as HermesError {
             loadError = e.fullMessage

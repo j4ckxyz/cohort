@@ -483,6 +483,14 @@ public final class ConversationState {
         if !pending.isEmpty {
             out.append(ChatItem(id: "trailing-tools", role: .assistant, text: "", tools: pending))
         }
+        // One id, one row. A server can send a row twice, and two rows without ids that say the same
+        // thing get the same one made up for them; a list with two alike isn't sure which is which.
+        var seen: [String: Int] = [:]
+        for i in out.indices {
+            let count = seen[out[i].id, default: 0] + 1
+            seen[out[i].id] = count
+            if count > 1 { out[i].id += "#\(count)" }
+        }
         return out
     }
 

@@ -77,6 +77,27 @@ Add `--disable-keychain` if it hangs. 179 tests in 25 suites pass (36 at the aud
 - [x] **25.** Bubble accessibility labels ignore Hide Personal Info `[C]` `ConversationView.swift:353`.
 - [x] **26.** `isActive` checks for `waiting_for_clarify`, which wasn't found in Hermes' API server code `[H]`.
 
+### Crashes and hangs
+
+Found from a crash report (0.3.0 on macOS 27.0, a few seconds after launch with bots that couldn't connect) and a read of the code for others. Tests are in `StabilityTests.swift` and `HostileInputTests.swift`.
+
+- [x] **27. Crash at launch in AppKit's layout** `[C]` `Stability.swift`, `RootView.swift`. AppKit ends the app when a window asks for more layout rounds in one frame than it has views, and each split-view column was telling the window its smallest size from whatever it showed. The columns now have fixed limits, and `Stability.install()` turns AppKit's exception into a log line. Not reproduced on macOS 27.2.1: the limits were measured before and after, and the setting was checked against a layout loop written for it.
+- [x] **28. Back without the main window, nothing works** `[C]` `CohortApp.swift`. Connecting started from the main window only, and the Dock icon did nothing until that window had been up once. The app now connects at launch, always shows the main window then, and leaves the Dock click to the system when it can't act on it.
+- [x] **29. Numbers too large for an `Int`** end the app: a message id, a routine's run count, token counts added together `[R]` `Models.swift`, `InspectorView.swift`.
+- [x] **30. A prompt id of `""` or `#`** ends the app when answered `[R]` `GatewayRuns.swift`.
+- [x] **31. A long line of `![` or `MEDIA:/`** in a message freezes the window for most of a minute each time the chat opens `[R]` `MessageContent.swift`. Addresses with brackets in them are read whole now, too.
+- [x] **32. A page written to be slow** freezes the window when its site's icon is looked up `[R]` `Favicons.swift`.
+- [x] **33. A gateway that repeats its first page** under a large total is asked for ever, and the app never finishes connecting `[R]` `GatewayClient.swift`.
+- [x] **34. Web pictures and icons are read whole into memory** before their size is checked `[C]` `MediaStore.swift`.
+- [x] **35. Dates of `nan`, `inf` or `1e300`, and cron minutes over 59,** reach the calendar `[C]` `Models.swift`.
+- [x] **36. Two rows with one id** in a chat, the `/model` menu or a routine's runs `[C]`.
+- [x] **37. The placeholder screens** (needs a key, sign in again, can't connect) run off both ends of a short window `[C]`. They scroll.
+- [x] **38. `swift run Cohort` ends at launch** with an exception from Notification Centre `[R]` `Notifier.swift`.
+- [ ] A long reply with a large table is parsed and laid out again on every streamed piece `[C]` `ConversationView.swift:512`, `Markdown.swift:273`. Slow, not a crash.
+- [ ] A picture under 25 MB with enormous dimensions is decoded at full size on the main thread `[C]` `MediaStore.swift`.
+- [ ] Keychain reads at launch wait on a locked keychain or its prompt, once per bot `[C]` `AppModel.swift:273`.
+- [ ] Tests and `cohort-snapshot` each leave an empty `cohort-*.plist` in `~/Library/Preferences` per run.
+
 ### Safety, build and release
 
 - [x] Confirm before **Delete Chat**: it deletes on the server `[C]` `SidebarView.swift:78`.

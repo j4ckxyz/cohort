@@ -4,15 +4,21 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
 
-    func applicationDidFinishLaunching(_ notification: Notification) { model?.miniChat.start() }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        model?.miniChat.start()
+        // Not left to the main window alone: the app can come back with only a chat's window, or none,
+        // and then nothing connected, nothing notified, and every chat sat on "Connecting…".
+        #if !COHORT_DEV_SEED
+        model?.start()
+        #endif
+    }
 
     /// Like Mail and Messages: closing the window leaves Cohort running, so replies still notify you and
     /// the mini chat's shortcut still works. ⌘Q quits.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if !hasVisibleWindows { model?.showMainWindow() }
-        return hasVisibleWindows
+        model?.dockIconClicked(hasVisibleWindows: hasVisibleWindows) ?? true
     }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
@@ -39,6 +45,7 @@ struct CohortApp: App {
     private let updater: Updater
 
     init() {
+        Stability.install()
         let updater = Updater()
         let model = AppModel.live()
         model.updater = updater
@@ -63,6 +70,8 @@ struct CohortApp: App {
                 }
         }
         .keyboardShortcut("0", modifiers: .command)
+        // Whatever was open last time: without the main window there's no way in but ⌘0.
+        .defaultLaunchBehavior(.presented)
         .defaultSize(width: 1180, height: 760)
         .windowToolbarStyle(.unified)
         .commands { CohortCommands(model: model) }

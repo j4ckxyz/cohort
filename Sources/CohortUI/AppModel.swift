@@ -241,6 +241,18 @@ public final class AppModel {
     @ObservationIgnored public private(set) lazy var miniChat = MiniChat(model: self)
     /// Brings the main window up, opening it if it's closed. Set by the app.
     @ObservationIgnored public var showMainWindow: () -> Void = {}
+    /// `showMainWindow` does something: the window has been on screen once, and left its way of opening itself here.
+    @ObservationIgnored public var canShowMainWindow = false
+
+    /// The Dock icon was clicked. True leaves opening a window to the system.
+    ///
+    /// With no window on screen that is ours to do, when we can. We can't before the main window has been up
+    /// once (the app came back with only a chat's window, say), and claiming to left the click doing nothing.
+    public func dockIconClicked(hasVisibleWindows: Bool) -> Bool {
+        guard !hasVisibleWindows, canShowMainWindow else { return true }
+        showMainWindow()
+        return false
+    }
     /// Chats whose turn from this Mac is just ending: nobody else is working in them.
     @ObservationIgnored private var settling: Set<String> = []
     @ObservationIgnored public var notifier: (any Notifier)?
